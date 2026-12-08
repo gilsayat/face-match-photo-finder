@@ -2,12 +2,20 @@ name: Build Windows Portable EXE
 
 on:
   push:
+    branches:
+      - main
+      - master
     tags:
       - 'v*'
   workflow_dispatch:
 
+concurrency:
+  group: build-windows-exe-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-windows-portable:
+    name: Build PhotoLab Focal Match v1.0 (Portable EXE)
     runs-on: windows-latest
     permissions:
       contents: write
@@ -16,33 +24,74 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: 22
-          cache: npm
+          node-version: '22'
 
-      - name: Install dependencies
-        run: npm install
+      - name: Install application dependencies
+        run: npm install --no-audit --no-fund
 
-      - name: Install Electron packager
-        run: npm install --no-save electron electron-builder
+      - name: Install Electron and packager
+        run: npm install --save-dev electron@35 electron-builder@25 --no-audit --no-fund
 
-      - name: Sync offline face models
-        run: npm run sync-models
+      - name: Type-check application
+        run: npm run lint
 
-      - name: Build web bundle and Windows Portable EXE
-        run: npm run build:exe
+      - name: Generate Windows icon and sync offline face models
+        run: |
+          npm run generate-icons
+          npm run sync-models
+
+      - name: Build production web bundle
+        run: npm run build
+
+      - name: Verify offline models and assets in dist
+        shell: pwsh
+        run: |
+          $required = @(
+            "build/icon.ico",
+            "dist/index.html",
+            "dist/assets/aistudio/pholab_2fc9610f.jpg",
+            "dist/models/ssd_mobilenetv1_model.bin",
+            "dist/models/ssd_mobilenetv1_model-weights_manifest.json",
+            "dist/models/face_landmark_68_model.bin",
+            "dist/models/face_landmark_68_model-weights_manifest.json",
+            "dist/models/face_recognition_model.bin",
+            "dist/models/face_recognition_model-weights_manifest.json"
+          )
+          foreach ($file in $required) {
+            if (-not (Test-Path $file)) {
+              Write-Error "Missing required offline asset: $file"
+              exit 1
+            }
+          }
+          Write-Host "All offline facial recognition models and assets verified."
+
+      - name: Package Windows Portable EXE
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npx electron-builder --win portable --x64 --publish never --config electron-builder.yml
+
+      - name: Report EXE size
+        shell: pwsh
+        run: |
+          $exe = Get-Item "release/PhotoLab-Focal-Match-v1.0-Portable.exe"
+          $mb = [math]::Round($exe.Length / 1MB, 2)
+          Write-Host "Built $($exe.Name) ($mb MB)"
+          "Built **$($exe.Name)** ($mb MB) — single-file offline Windows x64 portable executable." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
 
       - name: Upload Portable EXE Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PhotoLab-Focal-Match-v1.0-Portable
           path: release/PhotoLab-Focal-Match-v1.0-Portable.exe
+          retention-days: 30
           if-no-files-found: error
 
-      - name: Publish GitHub Release on Tag
+      - name: Publish GitHub Release on version tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          generate_release_notes: true
           files: release/PhotoLab-Focal-Match-v1.0-Portable.exe

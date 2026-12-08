@@ -10,11 +10,12 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js release",
     "lint": "tsc --noEmit",
+    "generate-icons": "node scripts/generate-icons.mjs",
     "sync-models": "node scripts/sync-models.mjs",
     "electron:dev": "npm run build && electron .",
     "electron:start": "electron .",
-    "electron:build": "npm run sync-models && npm run build && electron-builder --config electron-builder.yml",
-    "build:exe": "npm run sync-models && npm run build && electron-builder --win portable --x64 --config electron-builder.yml"
+    "electron:build": "npm run generate-icons && npm run sync-models && npm run build && electron-builder --publish never --config electron-builder.yml",
+    "build:exe": "npm run generate-icons && npm run sync-models && npm run build && electron-builder --win portable --x64 --publish never --config electron-builder.yml"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

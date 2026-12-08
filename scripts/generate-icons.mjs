@@ -163,9 +163,47 @@ function renderFocalIcon(size, maskable = false) {
   return encodePNG(size, size, buf);
 }
 
+function encodeICO(pngBuffers) {
+  const count = pngBuffers.length;
+  const header = Buffer.alloc(6);
+  header.writeUInt16LE(0, 0); // reserved
+  header.writeUInt16LE(1, 2); // type 1 = ICO
+  header.writeUInt16LE(count, 4);
+
+  const dirEntries = [];
+  let offset = 6 + count * 16;
+
+  for (const { size, data } of pngBuffers) {
+    const entry = Buffer.alloc(16);
+    entry[0] = size >= 256 ? 0 : size; // 0 means 256px in ICO spec
+    entry[1] = size >= 256 ? 0 : size;
+    entry[2] = 0; // color palette
+    entry[3] = 0; // reserved
+    entry.writeUInt16LE(1, 4); // color planes
+    entry.writeUInt16LE(32, 6); // bits per pixel
+    entry.writeUInt32LE(data.length, 8);
+    entry.writeUInt32LE(offset, 12);
+    dirEntries.push(entry);
+    offset += data.length;
+  }
+
+  return Buffer.concat([header, ...dirEntries, ...pngBuffers.map((p) => p.data)]);
+}
+
+const buildDir = path.resolve(__dirname, '..', 'build');
 fs.mkdirSync(publicDir, { recursive: true });
+fs.mkdirSync(buildDir, { recursive: true });
+
 fs.writeFileSync(path.join(publicDir, 'pwa-192x192.png'), renderFocalIcon(192, false));
 fs.writeFileSync(path.join(publicDir, 'pwa-512x512.png'), renderFocalIcon(512, false));
 fs.writeFileSync(path.join(publicDir, 'pwa-maskable-512x512.png'), renderFocalIcon(512, true));
 fs.writeFileSync(path.join(publicDir, 'apple-touch-icon.png'), renderFocalIcon(180, false));
-console.log('Generated PWA PNG icons in public/');
+
+const icoBuffer = encodeICO([
+  { size: 256, data: renderFocalIcon(256, false) },
+  { size: 64, data: renderFocalIcon(64, false) },
+  { size: 32, data: renderFocalIcon(32, false) },
+]);
+fs.writeFileSync(path.join(buildDir, 'icon.ico'), icoBuffer);
+
+console.log('Generated PWA PNG icons in public/ and Windows icon in build/icon.ico');
