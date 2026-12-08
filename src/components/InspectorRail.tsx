@@ -1,6 +1,7 @@
 import React, {useRef, useState} from 'react';
 import {
   Check,
+  ClipboardPaste,
   FolderOpen,
   ImagePlus,
   Loader2,
@@ -32,6 +33,7 @@ interface InspectorRailProps {
   batchSize: 1 | 2 | 4;
   useCache: boolean;
   onReferenceFile: (file: File) => void;
+  onPasteReference: () => void;
   onClearReference: () => void;
   onSelectFace: (faceId: string) => void;
   onSelectFolder: () => void;
@@ -67,6 +69,7 @@ export const InspectorRail: React.FC<InspectorRailProps> = ({
   batchSize,
   useCache,
   onReferenceFile,
+  onPasteReference,
   onClearReference,
   onSelectFace,
   onSelectFolder,
@@ -121,20 +124,32 @@ export const InspectorRail: React.FC<InspectorRailProps> = ({
     >
       {/* STEP 1: REFERENCE PHOTO & SINGLE-FACE SELECTION */}
       <section className="p-4 border-b border-[#222731]">
-        <div className="flex items-center justify-between mb-2.5">
+        <div className="flex items-center justify-between gap-2 mb-2.5">
           <h2 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#9AA2B1]">
             1. Reference Photo
           </h2>
-          {reference && (
+          <div className="flex items-center gap-2.5">
             <button
               type="button"
-              onClick={onClearReference}
-              disabled={isActiveRun}
-              className="text-[11px] text-[#697282] hover:text-[#F3F4F6] disabled:opacity-40 transition-colors cursor-pointer"
+              onClick={onPasteReference}
+              disabled={isActiveRun || isAnalyzingRef}
+              title="Paste image from clipboard (Ctrl+V)"
+              className="inline-flex items-center gap-1 text-[11px] text-[#9AA2B1] hover:text-[#E5A93C] disabled:opacity-40 transition-colors cursor-pointer"
             >
-              Replace
+              <ClipboardPaste className="w-3 h-3" />
+              Paste
             </button>
-          )}
+            {reference && (
+              <button
+                type="button"
+                onClick={onClearReference}
+                disabled={isActiveRun}
+                className="text-[11px] text-[#697282] hover:text-[#F3F4F6] disabled:opacity-40 transition-colors cursor-pointer"
+              >
+                Replace
+              </button>
+            )}
+          </div>
         </div>
 
         <input
@@ -181,9 +196,9 @@ export const InspectorRail: React.FC<InspectorRailProps> = ({
             ) : (
               <div className="flex flex-col items-center gap-1.5">
                 <ImagePlus className="w-5 h-5 text-[#9AA2B1] group-hover:text-[#E5A93C] transition-colors" />
-                <p className="text-xs font-medium text-[#F3F4F6]">Drop reference photo</p>
+                <p className="text-xs font-medium text-[#F3F4F6]">Drop or paste photo</p>
                 <p className="text-[11px] text-[#697282]">
-                  or click to browse · JPG, PNG, WebP
+                  Click to browse or press Ctrl+V
                 </p>
               </div>
             )}

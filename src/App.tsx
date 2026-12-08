@@ -291,6 +291,92 @@ export function App() {
     setRefError(null);
   }, []);
 
+  const handlePasteReference = useCallback(async () => {
+    if (scanProgress.status === 'scanning' || scanProgress.status === 'paused') {
+      showToast('Cancel the active search before changing the reference photo');
+      return;
+    }
+
+    if (!navigator.clipboard || typeof navigator.clipboard.read !== 'function') {
+      showToast('Press Ctrl+V to paste an image from your clipboard');
+      return;
+    }
+
+    try {
+      const items = await navigator.clipboard.read();
+      for (const item of items) {
+        const imageType = item.types.find((t) => t.startsWith('image/'));
+        if (imageType) {
+          const blob = await item.getType(imageType);
+          const ext = imageType.split('/')[1]?.split(';')[0] || 'png';
+          const file = new File([blob], `pasted-reference.${ext}`, {type: imageType});
+          await handleReferenceFile(file);
+          showToast('Pasted reference photo');
+          return;
+        }
+      }
+      showToast('No image found in clipboard');
+    } catch {
+      showToast('Press Ctrl+V to paste an image from your clipboard');
+    }
+  }, [handleReferenceFile, scanProgress.status, showToast]);
+
+  // Global Ctrl+V / Cmd+V listener for pasting a reference photo anywhere in the app
+  useEffect(() => {
+    const onWindowPaste = (e: ClipboardEvent) => {
+      if (scanProgress.status === 'scanning' || scanProgress.status === 'paused') return;
+
+      const activeEl = document.activeElement;
+      if (
+        activeEl &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          (activeEl as HTMLElement).isContentEditable)
+      ) {
+        return;
+      }
+
+      const data = e.clipboardData;
+      if (!data) return;
+
+      let imageFile: File | null = null;
+      if (data.items) {
+        for (let i = 0; i < data.items.length; i++) {
+          const item = data.items[i];
+          if (item.kind === 'file' && item.type.startsWith('image/')) {
+            imageFile = item.getAsFile();
+            if (imageFile) break;
+          }
+        }
+      }
+      if (!imageFile && data.files) {
+        for (let i = 0; i < data.files.length; i++) {
+          if (data.files[i].type.startsWith('image/')) {
+            imageFile = data.files[i];
+            break;
+          }
+        }
+      }
+
+      if (imageFile) {
+        e.preventDefault();
+        const namedFile =
+          imageFile.name && imageFile.name.trim().length > 0
+            ? imageFile
+            : new File(
+                [imageFile],
+                `pasted-reference.${imageFile.type.split('/')[1] || 'png'}`,
+                {type: imageFile.type || 'image/png'}
+              );
+        void handleReferenceFile(namedFile);
+        showToast('Pasted reference photo');
+      }
+    };
+
+    window.addEventListener('paste', onWindowPaste);
+    return () => window.removeEventListener('paste', onWindowPaste);
+  }, [handleReferenceFile, scanProgress.status, showToast]);
+
   const handleSelectFace = useCallback((faceId: string) => {
     setReference((prev) => (prev ? {...prev, selectedFaceId: faceId} : prev));
     setReviewDecisions({});
@@ -835,6 +921,7 @@ export function App() {
           batchSize={batchSize}
           useCache={useCache}
           onReferenceFile={handleReferenceFile}
+          onPasteReference={handlePasteReference}
           onClearReference={handleClearReference}
           onSelectFace={handleSelectFace}
           onSelectFolder={handleSelectFolder}

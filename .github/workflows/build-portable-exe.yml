@@ -30,10 +30,10 @@ jobs:
           node-version: '22'
 
       - name: Install application dependencies
-        run: npm install --no-audit --no-fund
+        run: npm install --legacy-peer-deps --no-audit --no-fund
 
       - name: Install Electron and packager
-        run: npm install --save-dev electron@35 electron-builder@25 --no-audit --no-fund
+        run: npm install --save-dev --legacy-peer-deps electron@35 electron-builder@25 --no-audit --no-fund
 
       - name: Type-check application
         run: npm run lint
