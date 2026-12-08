@@ -1,0 +1,6 @@
+{
+  "name": "FocalMatch",
+  "description": "Offline desktop facial recognition photo finder that scans local folders and subfolders to locate every image matching selected faces.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

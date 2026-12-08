@@ -1,0 +1,33 @@
+appId: com.pixelsphotolab.focalmatch
+productName: PhotoLab Focal Match v1.0
+asar: true
+compression: maximum
+electronLanguages:
+  - en-US
+directories:
+  output: release
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+  - "!node_modules/**/*"
+  - "!src/**/*"
+  - "!public/**/*"
+  - "!scripts/**/*"
+  - "!**/*.map"
+win:
+  icon: public/pwa-512x512.png
+  target:
+    - target: portable
+      arch:
+        - x64
+portable:
+  artifactName: PhotoLab-Focal-Match-v1.0-Portable.exe
+mac:
+  category: public.app-category.photography
+  target:
+    - dmg
+linux:
+  category: Graphics
+  target:
+    - AppImage

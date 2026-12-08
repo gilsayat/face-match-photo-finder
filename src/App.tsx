@@ -1,0 +1,934 @@
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {InspectorRail} from './components/InspectorRail';
+import {LightboxModal} from './components/LightboxModal';
+import {ResultsLightTable} from './components/ResultsLightTable';
+import {ResultsToolbar} from './components/ResultsToolbar';
+import {TopBar} from './components/TopBar';
+import {
+  clearDescriptorCache,
+  getCachedEmbeddingsByHash,
+  setCachedEmbeddingsByHash,
+} from './services/descriptorCache';
+import {
+  analyzeReferencePhoto,
+  distanceToSimilarityScore,
+  ensureFaceModelsLoaded,
+  euclideanDistance,
+  evaluatePhotosAgainstReferenceFace,
+  extractPhotoFacesFromBlob,
+  generateThumbnailFromBlob,
+  getActiveEngineBackend,
+  qualityRank,
+} from './services/faceEngine';
+import {
+  discoverFromFileList,
+  readTargetFileWithHash,
+  selectAndDiscoverTargetFolder,
+} from './services/folderScanner';
+import {
+  exportMatchesAsZip,
+  exportResultsAsCsv,
+  exportResultsAsJson,
+} from './services/zipExport';
+import type {
+  CategoryFilter,
+  EvaluatedPhotoResult,
+  ReferencePhotoState,
+  ReviewDecision,
+  ScanIntegrityIssue,
+  ScanProgress,
+  ScannedPhoto,
+  SortOption,
+  StagedFolderSelection,
+  StagedTargetFile,
+  ViewMode,
+} from './types/face';
+
+const INITIAL_PROGRESS: ScanProgress = {
+  total: 0,
+  processed: 0,
+  facesDetected: 0,
+  highMatches: 0,
+  reviewMatches: 0,
+  cacheHits: 0,
+  issuesCount: 0,
+  currentFile: '',
+  status: 'idle',
+  backend: 'webgl',
+};
+
+let runtimeIssueSeq = 0;
+function makeRuntimeIssue(
+  kind: ScanIntegrityIssue['kind'],
+  target: StagedTargetFile,
+  reason: string,
+  duplicateOf?: string
+): ScanIntegrityIssue {
+  runtimeIssueSeq += 1;
+  return {
+    id: `rt-issue-${Date.now()}-${runtimeIssueSeq}`,
+    kind,
+    path: target.fullPath,
+    folderPath: target.folderPath,
+    reason,
+    duplicateOf,
+  };
+}
+
+export function App() {
+  const [modelStatus, setModelStatus] = useState('Loading offline models...');
+
+  // Step 1: Single reference photo + strictly one selected face
+  const [reference, setReference] = useState<ReferencePhotoState | null>(null);
+  const [isAnalyzingRef, setIsAnalyzingRef] = useState(false);
+  const [refError, setRefError] = useState<string | null>(null);
+
+  // Step 2: Target folder staging + search configuration
+  const [stagedFolder, setStagedFolder] = useState<StagedFolderSelection | null>(null);
+  const [isDiscoveringFolder, setIsDiscoveringFolder] = useState(false);
+  const [batchSize, setBatchSize] = useState<1 | 2 | 4>(2);
+  const [useCache, setUseCache] = useState(true);
+
+  // Step 3: Scan results & integrity log
+  const [scannedPhotos, setScannedPhotos] = useState<ScannedPhoto[]>([]);
+  const [integrityIssues, setIntegrityIssues] = useState<ScanIntegrityIssue[]>([]);
+  const [scanProgress, setScanProgress] = useState<ScanProgress>(INITIAL_PROGRESS);
+
+  // Step 4: Strict precision thresholds & review state
+  const [highThreshold, setHighThreshold] = useState(75);
+  const [reviewThreshold, setReviewThreshold] = useState(60);
+  const [reviewDecisions, setReviewDecisions] = useState<Record<string, ReviewDecision>>({});
+  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('matches');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [sortBy, setSortBy] = useState<SortOption>('similarity');
+  const [viewMode, setViewMode] = useState<ViewMode>('list');
+
+  // Selection, lightbox, exports, toast
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [preserveFolders, setPreserveFolders] = useState(true);
+  const [isExportingZip, setIsExportingZip] = useState(false);
+  const [zipProgress, setZipProgress] = useState(0);
+  const [lightboxPhotoId, setLightboxPhotoId] = useState<string | null>(null);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  // Refs for pause/resume/cancel and hidden fallback folder input
+  const fallbackFolderInputRef = useRef<HTMLInputElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const isPausedRef = useRef(false);
+  const resumeResolverRef = useRef<(() => void) | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((message: string) => {
+    setToastMessage(message);
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage(null);
+    }, 3200);
+  }, []);
+
+  // Preload offline models on mount
+  useEffect(() => {
+    let active = true;
+    ensureFaceModelsLoaded((msg) => {
+      if (active) setModelStatus(msg);
+    })
+      .then((backend) => {
+        if (active) {
+          setScanProgress((prev) => ({...prev, backend}));
+        }
+      })
+      .catch((err) => {
+        if (active) {
+          setModelStatus(
+            err instanceof Error ? `Model error: ${err.message}` : 'Model initialization failed'
+          );
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Cleanup reference preview object URL on change/unmount
+  useEffect(() => {
+    const url = reference?.previewUrl;
+    return () => {
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [reference?.previewUrl]);
+
+  // Set webkitdirectory attributes cleanly on the hidden fallback input
+  useEffect(() => {
+    const input = fallbackFolderInputRef.current;
+    if (input) {
+      input.setAttribute('webkitdirectory', '');
+      input.setAttribute('directory', '');
+    }
+  }, []);
+
+  const selectedRefFace = useMemo(
+    () => reference?.faces.find((f) => f.id === reference.selectedFaceId) ?? null,
+    [reference]
+  );
+
+  // Live evaluation of all indexed photos against ONLY the single selected reference face
+  const evaluatedResults = useMemo(
+    () =>
+      evaluatePhotosAgainstReferenceFace(
+        scannedPhotos,
+        selectedRefFace,
+        highThreshold,
+        reviewThreshold,
+        reviewDecisions
+      ),
+    [scannedPhotos, selectedRefFace, highThreshold, reviewThreshold, reviewDecisions]
+  );
+
+  const categoryCounts = useMemo(() => {
+    let high = 0;
+    let review = 0;
+    let none = 0;
+    for (const r of evaluatedResults) {
+      if (r.category === 'high') high += 1;
+      else if (r.category === 'review') review += 1;
+      else none += 1;
+    }
+    return {
+      matches: high + review,
+      high,
+      review,
+      none,
+      issues: integrityIssues.length,
+    };
+  }, [evaluatedResults, integrityIssues.length]);
+
+  const visibleResults = useMemo(() => {
+    if (categoryFilter === 'issues') return [];
+
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = evaluatedResults.filter((item) => {
+      if (categoryFilter === 'matches' && item.category === 'none') return false;
+      if (categoryFilter === 'high' && item.category !== 'high') return false;
+      if (categoryFilter === 'review' && item.category !== 'review') return false;
+      if (categoryFilter === 'none' && item.category !== 'none') return false;
+
+      if (q) {
+        const hay = `${item.photo.name} ${item.photo.fullPath} ${item.photo.folderPath}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const sorted = [...filtered];
+    sorted.sort((a, b) => {
+      if (sortBy === 'similarity') {
+        if (b.bestSimilarity !== a.bestSimilarity) return b.bestSimilarity - a.bestSimilarity;
+        return a.bestDistance - b.bestDistance;
+      }
+      if (sortBy === 'quality') {
+        const qDiff = qualityRank(b.qualityLabel) - qualityRank(a.qualityLabel);
+        if (qDiff !== 0) return qDiff;
+        return b.bestSimilarity - a.bestSimilarity;
+      }
+      if (sortBy === 'path') {
+        return a.photo.fullPath.localeCompare(b.photo.fullPath);
+      }
+      return a.photo.name.localeCompare(b.photo.name);
+    });
+    return sorted;
+  }, [evaluatedResults, categoryFilter, searchQuery, sortBy]);
+
+  // Keep selectedIds synced to visible items when filters change
+  const visibleSelectedCount = useMemo(() => {
+    let count = 0;
+    for (const item of visibleResults) {
+      if (selectedIds.has(item.photo.id)) count += 1;
+    }
+    return count;
+  }, [visibleResults, selectedIds]);
+
+  const lightboxIndex = useMemo(() => {
+    if (!lightboxPhotoId) return -1;
+    return visibleResults.findIndex((r) => r.photo.id === lightboxPhotoId);
+  }, [lightboxPhotoId, visibleResults]);
+
+  const activeLightboxResult: EvaluatedPhotoResult | null =
+    lightboxIndex >= 0 ? visibleResults[lightboxIndex] : null;
+
+  const hasSessionData =
+    scanProgress.status !== 'idle' ||
+    scannedPhotos.length > 0 ||
+    (categoryFilter === 'issues' && integrityIssues.length > 0);
+
+  // STEP 1 HANDLERS
+  const handleReferenceFile = useCallback(async (file: File) => {
+    setIsAnalyzingRef(true);
+    setRefError(null);
+    try {
+      const analysis = await analyzeReferencePhoto(file);
+      const firstFaceId = analysis.faces.length > 0 ? analysis.faces[0].id : null;
+      setReference({
+        file,
+        name: file.name,
+        previewUrl: analysis.previewUrl,
+        naturalWidth: analysis.naturalWidth,
+        naturalHeight: analysis.naturalHeight,
+        faces: analysis.faces,
+        selectedFaceId: firstFaceId,
+      });
+      setReviewDecisions({});
+    } catch (err) {
+      setRefError(err instanceof Error ? err.message : 'Unable to analyze reference photo');
+    } finally {
+      setIsAnalyzingRef(false);
+    }
+  }, []);
+
+  const handleClearReference = useCallback(() => {
+    setReference(null);
+    setRefError(null);
+  }, []);
+
+  const handleSelectFace = useCallback((faceId: string) => {
+    setReference((prev) => (prev ? {...prev, selectedFaceId: faceId} : prev));
+    setReviewDecisions({});
+    setSelectedIds(new Set());
+  }, []);
+
+  // STEP 2 HANDLERS: NATIVE FOLDER DISCOVERY (STAGING ONLY, EXPLICIT START)
+  const applyStagedFolder = useCallback(
+    (selection: StagedFolderSelection) => {
+      setStagedFolder(selection);
+      setScannedPhotos([]);
+      setSelectedIds(new Set());
+      setReviewDecisions({});
+      setIntegrityIssues(selection.discoveryIssues);
+      setScanProgress({
+        ...INITIAL_PROGRESS,
+        total: selection.files.length,
+        issuesCount: selection.discoveryIssues.length,
+        backend: getActiveEngineBackend(),
+      });
+      if (selection.files.length === 0) {
+        showToast(
+          selection.discoveryIssues.length > 0
+            ? `No supported photos found (${selection.discoveryIssues.length} skipped)`
+            : 'No supported photos found in that folder'
+        );
+      } else {
+        showToast(
+          `Folder ready: ${selection.files.length.toLocaleString()} photos across ${selection.folderCount} ${
+            selection.folderCount === 1 ? 'folder' : 'folders'
+          }`
+        );
+      }
+    },
+    [showToast]
+  );
+
+  const handleSelectFolder = useCallback(async () => {
+    setIsDiscoveringFolder(true);
+    try {
+      const selection = await selectAndDiscoverTargetFolder();
+      if (selection) {
+        applyStagedFolder(selection);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message === 'FALLBACK_REQUIRED') {
+        fallbackFolderInputRef.current?.click();
+      } else {
+        showToast(err instanceof Error ? err.message : 'Unable to access folder');
+      }
+    } finally {
+      setIsDiscoveringFolder(false);
+    }
+  }, [applyStagedFolder, showToast]);
+
+  const handleFallbackFolderChange = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      const list = e.target.files;
+      if (list && list.length > 0) {
+        const selection = discoverFromFileList(list);
+        applyStagedFolder(selection);
+      }
+      e.target.value = '';
+    },
+    [applyStagedFolder]
+  );
+
+  // STEP 3 HANDLERS: BATCHED ASYNC RECURSIVE SEARCH WITH PAUSE / RESUME / CANCEL
+  const waitIfPaused = useCallback(async (signal: AbortSignal) => {
+    if (!isPausedRef.current) return;
+    await new Promise<void>((resolve) => {
+      const onAbort = () => {
+        resumeResolverRef.current = null;
+        resolve();
+      };
+      signal.addEventListener('abort', onAbort, {once: true});
+      resumeResolverRef.current = () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      };
+    });
+  }, []);
+
+  const handlePauseScan = useCallback(() => {
+    isPausedRef.current = true;
+    setScanProgress((prev) =>
+      prev.status === 'scanning' ? {...prev, status: 'paused'} : prev
+    );
+  }, []);
+
+  const handleResumeScan = useCallback(() => {
+    isPausedRef.current = false;
+    setScanProgress((prev) =>
+      prev.status === 'paused' ? {...prev, status: 'scanning'} : prev
+    );
+    const resolver = resumeResolverRef.current;
+    resumeResolverRef.current = null;
+    resolver?.();
+  }, []);
+
+  const handleCancelScan = useCallback(() => {
+    isPausedRef.current = false;
+    abortControllerRef.current?.abort();
+    const resolver = resumeResolverRef.current;
+    resumeResolverRef.current = null;
+    resolver?.();
+  }, []);
+
+  const handleStartSearch = useCallback(async () => {
+    if (!selectedRefFace || !stagedFolder || stagedFolder.files.length === 0) return;
+
+    // Abort any lingering run
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    isPausedRef.current = false;
+    resumeResolverRef.current = null;
+
+    const backend = await ensureFaceModelsLoaded((msg) => setModelStatus(msg));
+    const files = stagedFolder.files;
+    const baseIssues = [...stagedFolder.discoveryIssues];
+
+    setScannedPhotos([]);
+    setSelectedIds(new Set());
+    setReviewDecisions({});
+    setIntegrityIssues(baseIssues);
+    setCategoryFilter('matches');
+    setScanProgress({
+      total: files.length,
+      processed: 0,
+      facesDetected: 0,
+      highMatches: 0,
+      reviewMatches: 0,
+      cacheHits: 0,
+      issuesCount: baseIssues.length,
+      currentFile: files[0]?.relativePath ?? '',
+      status: 'scanning',
+      backend,
+    });
+
+    const seenHashes = new Map<string, string>();
+    const refDescriptor = selectedRefFace.descriptor;
+    const effReview = Math.min(reviewThreshold, highThreshold);
+
+    let processed = 0;
+    let facesDetected = 0;
+    let highMatches = 0;
+    let reviewMatches = 0;
+    let cacheHits = 0;
+    let issuesCount = baseIssues.length;
+
+    const processSingleTarget = async (
+      target: StagedTargetFile
+    ): Promise<{photo?: ScannedPhoto; issue?: ScanIntegrityIssue; wasCacheHit?: boolean}> => {
+      try {
+        const {blob, sha256} = await readTargetFileWithHash(target);
+        if (controller.signal.aborted) return {};
+
+        const existingPath = seenHashes.get(sha256);
+        if (existingPath) {
+          return {
+            issue: makeRuntimeIssue(
+              'duplicate',
+              target,
+              'Byte-identical duplicate skipped to prevent duplicate results',
+              existingPath
+            ),
+          };
+        }
+        seenHashes.set(sha256, target.fullPath);
+
+        if (useCache) {
+          const cached = await getCachedEmbeddingsByHash(sha256);
+          if (cached) {
+            const thumbnailUrl = await generateThumbnailFromBlob(blob, target.name);
+            return {
+              wasCacheHit: true,
+              photo: {
+                id: target.id,
+                name: target.name,
+                relativePath: target.relativePath,
+                fullPath: target.fullPath,
+                folderPath: target.folderPath,
+                size: target.size,
+                lastModified: target.lastModified,
+                contentHash: sha256,
+                width: cached.width,
+                height: cached.height,
+                thumbnailUrl,
+                faces: cached.faces,
+                fromCache: true,
+                source: target.source,
+                file: target.file,
+                fileHandle: target.fileHandle,
+                status: 'indexed',
+              },
+            };
+          }
+        }
+
+        const extracted = await extractPhotoFacesFromBlob(blob, target.name);
+        if (useCache) {
+          void setCachedEmbeddingsByHash(sha256, {
+            width: extracted.width,
+            height: extracted.height,
+            faces: extracted.faces,
+          });
+        }
+
+        return {
+          wasCacheHit: false,
+          photo: {
+            id: target.id,
+            name: target.name,
+            relativePath: target.relativePath,
+            fullPath: target.fullPath,
+            folderPath: target.folderPath,
+            size: target.size,
+            lastModified: target.lastModified,
+            contentHash: sha256,
+            width: extracted.width,
+            height: extracted.height,
+            thumbnailUrl: extracted.thumbnailUrl,
+            faces: extracted.faces,
+            fromCache: false,
+            source: target.source,
+            file: target.file,
+            fileHandle: target.fileHandle,
+            status: 'indexed',
+          },
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to process photograph';
+        const isUnreadable =
+          msg.toLowerCase().includes('unreadable') ||
+          msg.toLowerCase().includes('corrupt') ||
+          msg.toLowerCase().includes('invalid image');
+        return {
+          issue: makeRuntimeIssue(isUnreadable ? 'unreadable' : 'error', target, msg),
+        };
+      }
+    };
+
+    for (let i = 0; i < files.length; i += batchSize) {
+      await waitIfPaused(controller.signal);
+      if (controller.signal.aborted) break;
+
+      const batch = files.slice(i, i + batchSize);
+      setScanProgress((prev) => ({
+        ...prev,
+        currentFile: batch[0]?.relativePath ?? prev.currentFile,
+      }));
+
+      const outcomes = await Promise.all(batch.map((target) => processSingleTarget(target)));
+      if (controller.signal.aborted) break;
+
+      const newPhotos: ScannedPhoto[] = [];
+      const newIssues: ScanIntegrityIssue[] = [];
+
+      for (const out of outcomes) {
+        processed += 1;
+        if (out.photo) {
+          newPhotos.push(out.photo);
+          facesDetected += out.photo.faces.length;
+          if (out.wasCacheHit) cacheHits += 1;
+
+          // Track live potential match counters against the single selected reference face
+          let bestScore = 0;
+          for (const face of out.photo.faces) {
+            const dist = euclideanDistance(refDescriptor, face.descriptor);
+            const score = distanceToSimilarityScore(dist);
+            if (score > bestScore) bestScore = score;
+          }
+          if (out.photo.faces.length > 0) {
+            if (bestScore >= highThreshold) highMatches += 1;
+            else if (bestScore >= effReview) reviewMatches += 1;
+          }
+        }
+        if (out.issue) {
+          newIssues.push(out.issue);
+          issuesCount += 1;
+        }
+      }
+
+      if (newPhotos.length > 0) {
+        setScannedPhotos((prev) => [...prev, ...newPhotos]);
+      }
+      if (newIssues.length > 0) {
+        setIntegrityIssues((prev) => [...prev, ...newIssues]);
+      }
+
+      setScanProgress({
+        total: files.length,
+        processed,
+        facesDetected,
+        highMatches,
+        reviewMatches,
+        cacheHits,
+        issuesCount,
+        currentFile: batch[batch.length - 1]?.relativePath ?? '',
+        status: isPausedRef.current ? 'paused' : 'scanning',
+        backend,
+      });
+
+      // Yield briefly to keep UI responsive on large collections
+      await new Promise((r) => window.setTimeout(r, 0));
+    }
+
+    const cancelled = controller.signal.aborted;
+    setScanProgress((prev) => ({
+      ...prev,
+      processed,
+      facesDetected,
+      highMatches,
+      reviewMatches,
+      cacheHits,
+      issuesCount,
+      currentFile: '',
+      status: cancelled ? 'cancelled' : 'completed',
+    }));
+
+    showToast(
+      cancelled
+        ? `Search cancelled after ${processed.toLocaleString()} files`
+        : `Search complete · ${highMatches} high confidence, ${reviewMatches} review required`
+    );
+  }, [
+    selectedRefFace,
+    stagedFolder,
+    batchSize,
+    useCache,
+    highThreshold,
+    reviewThreshold,
+    waitIfPaused,
+    showToast,
+  ]);
+
+  // THRESHOLD HANDLERS
+  const handleHighThresholdChange = useCallback((val: number) => {
+    setHighThreshold(val);
+    setReviewThreshold((prev) => Math.min(prev, val));
+  }, []);
+
+  const handleReviewThresholdChange = useCallback(
+    (val: number) => {
+      setReviewThreshold(Math.min(val, highThreshold));
+    },
+    [highThreshold]
+  );
+
+  // REVIEW, SELECTION & FILE ACTIONS
+  const handleSetReviewDecision = useCallback(
+    (photoId: string, decision: ReviewDecision) => {
+      setReviewDecisions((prev) => ({...prev, [photoId]: decision}));
+    },
+    []
+  );
+
+  const handleToggleSelect = useCallback((photoId: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(photoId)) next.delete(photoId);
+      else next.add(photoId);
+      return next;
+    });
+  }, []);
+
+  const handleToggleSelectAll = useCallback(() => {
+    if (visibleResults.length === 0) return;
+    if (visibleSelectedCount === visibleResults.length) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(visibleResults.map((r) => r.photo.id)));
+    }
+  }, [visibleResults, visibleSelectedCount]);
+
+  const handleCopyText = useCallback(
+    async (text: string, label: string) => {
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast(label);
+      } catch {
+        showToast('Clipboard permission unavailable');
+      }
+    },
+    [showToast]
+  );
+
+  const handleOpenOriginal = useCallback(
+    async (result: EvaluatedPhotoResult) => {
+      const desktop = window.focalMatchDesktop;
+      if (desktop?.isElectron && result.photo.source === 'electron') {
+        const res = await desktop.openOriginalPhoto(result.photo.fullPath);
+        if (!res.ok) {
+          showToast(res.error || 'Could not open original file');
+        }
+        return;
+      }
+      setLightboxPhotoId(result.photo.id);
+    },
+    [showToast]
+  );
+
+  const handleOpenFolder = useCallback(
+    async (result: EvaluatedPhotoResult) => {
+      const desktop = window.focalMatchDesktop;
+      if (desktop?.isElectron && result.photo.source === 'electron') {
+        const res = await desktop.openContainingFolder(result.photo.fullPath);
+        if (!res.ok) {
+          showToast(res.error || 'Could not open containing folder');
+        }
+        return;
+      }
+      await handleCopyText(result.photo.folderPath, `Copied folder path: ${result.photo.folderPath}`);
+    },
+    [handleCopyText, showToast]
+  );
+
+  // EXPORTS
+  const getExportTargets = useCallback((): EvaluatedPhotoResult[] => {
+    if (visibleSelectedCount > 0) {
+      return visibleResults.filter((r) => selectedIds.has(r.photo.id));
+    }
+    return visibleResults;
+  }, [visibleResults, selectedIds, visibleSelectedCount]);
+
+  const handleCopyPaths = useCallback(() => {
+    const targets = getExportTargets();
+    if (targets.length === 0) return;
+    const text = targets.map((r) => r.photo.fullPath).join('\n');
+    void handleCopyText(
+      text,
+      `Copied ${targets.length.toLocaleString()} file ${targets.length === 1 ? 'path' : 'paths'}`
+    );
+  }, [getExportTargets, handleCopyText]);
+
+  const handleExportCsv = useCallback(() => {
+    const targets =
+      categoryFilter === 'issues' ? evaluatedResults : getExportTargets();
+    exportResultsAsCsv(targets, integrityIssues, {
+      referenceName: reference?.name ?? 'Unknown',
+      selectedFaceIndex: selectedRefFace?.index ?? 1,
+      rootPath: stagedFolder?.rootPath ?? '',
+      highThreshold,
+      reviewThreshold,
+    });
+    showToast('Exported CSV report');
+  }, [
+    categoryFilter,
+    evaluatedResults,
+    getExportTargets,
+    integrityIssues,
+    reference?.name,
+    selectedRefFace?.index,
+    stagedFolder?.rootPath,
+    highThreshold,
+    reviewThreshold,
+    showToast,
+  ]);
+
+  const handleExportJson = useCallback(() => {
+    const targets =
+      categoryFilter === 'issues' ? evaluatedResults : getExportTargets();
+    exportResultsAsJson(targets, integrityIssues, {
+      referenceName: reference?.name ?? 'Unknown',
+      selectedFaceIndex: selectedRefFace?.index ?? 1,
+      rootPath: stagedFolder?.rootPath ?? '',
+      highThreshold,
+      reviewThreshold,
+    });
+    showToast('Exported JSON report');
+  }, [
+    categoryFilter,
+    evaluatedResults,
+    getExportTargets,
+    integrityIssues,
+    reference?.name,
+    selectedRefFace?.index,
+    stagedFolder?.rootPath,
+    highThreshold,
+    reviewThreshold,
+    showToast,
+  ]);
+
+  const handleDownloadZip = useCallback(async () => {
+    const targets = getExportTargets();
+    if (targets.length === 0) return;
+    setIsExportingZip(true);
+    setZipProgress(0);
+    try {
+      await exportMatchesAsZip(targets, {
+        preserveFolders,
+        onProgress: setZipProgress,
+      });
+      showToast(`Exported ${targets.length.toLocaleString()} photos to ZIP`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'ZIP export failed');
+    } finally {
+      setIsExportingZip(false);
+    }
+  }, [getExportTargets, preserveFolders, showToast]);
+
+  const handleClearCache = useCallback(async () => {
+    await clearDescriptorCache();
+    showToast('Cleared cached face embeddings');
+  }, [showToast]);
+
+  const handlePrevLightbox = useCallback(() => {
+    if (visibleResults.length === 0 || lightboxIndex < 0) return;
+    const prevIdx = (lightboxIndex - 1 + visibleResults.length) % visibleResults.length;
+    setLightboxPhotoId(visibleResults[prevIdx].photo.id);
+  }, [visibleResults, lightboxIndex]);
+
+  const handleNextLightbox = useCallback(() => {
+    if (visibleResults.length === 0 || lightboxIndex < 0) return;
+    const nextIdx = (lightboxIndex + 1) % visibleResults.length;
+    setLightboxPhotoId(visibleResults[nextIdx].photo.id);
+  }, [visibleResults, lightboxIndex]);
+
+  return (
+    <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#0B0C0E] text-[#F3F4F6]">
+      <TopBar />
+
+      {/* Hidden native folder picker fallback for browsers without showDirectoryPicker */}
+      <input
+        ref={fallbackFolderInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={handleFallbackFolderChange}
+      />
+
+      <div id="workspace" className="flex-1 min-h-0 flex flex-row overflow-hidden">
+        <InspectorRail
+          reference={reference}
+          isAnalyzingRef={isAnalyzingRef}
+          refError={refError}
+          stagedFolder={stagedFolder}
+          isDiscoveringFolder={isDiscoveringFolder}
+          scanProgress={scanProgress}
+          modelStatus={modelStatus}
+          batchSize={batchSize}
+          useCache={useCache}
+          onReferenceFile={handleReferenceFile}
+          onClearReference={handleClearReference}
+          onSelectFace={handleSelectFace}
+          onSelectFolder={handleSelectFolder}
+          onBatchSizeChange={setBatchSize}
+          onUseCacheChange={setUseCache}
+          onStartSearch={handleStartSearch}
+          onPauseScan={handlePauseScan}
+          onResumeScan={handleResumeScan}
+          onCancelScan={handleCancelScan}
+          onClearCache={handleClearCache}
+          onOpenIssuesTab={() => setCategoryFilter('issues')}
+        />
+
+        <main className="flex-1 min-w-0 min-h-0 flex flex-col bg-[#0B0C0E]">
+          {hasSessionData && (
+            <ResultsToolbar
+              categoryFilter={categoryFilter}
+              counts={categoryCounts}
+              highThreshold={highThreshold}
+              reviewThreshold={reviewThreshold}
+              searchQuery={searchQuery}
+              sortBy={sortBy}
+              viewMode={viewMode}
+              visibleCount={visibleResults.length}
+              selectedCount={visibleSelectedCount}
+              preserveFolders={preserveFolders}
+              isExportingZip={isExportingZip}
+              zipProgress={zipProgress}
+              onCategoryChange={setCategoryFilter}
+              onHighThresholdChange={handleHighThresholdChange}
+              onReviewThresholdChange={handleReviewThresholdChange}
+              onSearchQueryChange={setSearchQuery}
+              onSortChange={setSortBy}
+              onViewModeChange={setViewMode}
+              onToggleSelectAll={handleToggleSelectAll}
+              onPreserveFoldersChange={setPreserveFolders}
+              onCopyPaths={handleCopyPaths}
+              onExportCsv={handleExportCsv}
+              onExportJson={handleExportJson}
+              onDownloadZip={handleDownloadZip}
+            />
+          )}
+
+          <ResultsLightTable
+            hasSessionData={hasSessionData}
+            isScanning={scanProgress.status === 'scanning'}
+            categoryFilter={categoryFilter}
+            results={visibleResults}
+            issues={integrityIssues}
+            scannedCount={evaluatedResults.length}
+            noMatchCount={categoryCounts.none}
+            issuesCount={categoryCounts.issues}
+            viewMode={viewMode}
+            selectedIds={selectedIds}
+            onToggleSelect={handleToggleSelect}
+            onOpenLightbox={(res) => setLightboxPhotoId(res.photo.id)}
+            onOpenOriginal={handleOpenOriginal}
+            onOpenFolder={handleOpenFolder}
+            onCopyPath={(p) => void handleCopyText(p, 'Copied full file path')}
+            onSetReviewDecision={handleSetReviewDecision}
+            onCategoryChange={setCategoryFilter}
+          />
+
+          <footer className="shrink-0 py-1.5 text-center text-[10px] tracking-wide text-[#525A69] select-none">
+            Created by Gil Sayat
+          </footer>
+        </main>
+      </div>
+
+      <LightboxModal
+        result={activeLightboxResult}
+        referenceFace={selectedRefFace}
+        currentIndex={lightboxIndex}
+        totalCount={visibleResults.length}
+        onClose={() => setLightboxPhotoId(null)}
+        onPrev={handlePrevLightbox}
+        onNext={handleNextLightbox}
+        onCopyPath={(p) => void handleCopyText(p, 'Copied file path')}
+        onOpenOriginal={handleOpenOriginal}
+        onOpenFolder={handleOpenFolder}
+        onSetReviewDecision={handleSetReviewDecision}
+      />
+
+      {toastMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 right-4 z-50 rounded-md border border-[#343B48] bg-[#16191F] px-3.5 py-2 text-xs text-[#F3F4F6] shadow-lg"
+        >
+          {toastMessage}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;
