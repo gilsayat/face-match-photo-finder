@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   build-windows-portable:
-    name: Build PhotoLab Focal Match v1.0 (Portable EXE)
+    name: Build PhotoLab Focal Match v1.0 (Tauri Portable EXE)
     runs-on: windows-latest
     permissions:
       contents: write
@@ -29,16 +29,21 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: 'src-tauri -> target'
+
       - name: Install application dependencies
         run: npm install --legacy-peer-deps --no-audit --no-fund
-
-      - name: Install Electron and packager
-        run: npm install --save-dev --legacy-peer-deps electron@35 electron-builder@25 --no-audit --no-fund
 
       - name: Type-check application
         run: npm run lint
 
-      - name: Generate Windows icon and sync offline face models
+      - name: Generate Windows icons and sync offline face models
         run: |
           npm run generate-icons
           npm run sync-models
@@ -46,11 +51,12 @@ jobs:
       - name: Build production web bundle
         run: npm run build
 
-      - name: Verify offline models and assets in dist
+      - name: Verify offline models and icons before packaging
         shell: pwsh
         run: |
           $required = @(
-            "build/icon.ico",
+            "src-tauri/icons/icon.ico",
+            "src-tauri/icons/icon.png",
             "dist/index.html",
             "dist/assets/aistudio/pholab_2fc9610f.jpg",
             "dist/models/ssd_mobilenetv1_model.bin",
@@ -66,20 +72,26 @@ jobs:
               exit 1
             }
           }
-          Write-Host "All offline facial recognition models and assets verified."
+          Write-Host "All offline facial recognition models and icons verified."
 
-      - name: Package Windows Portable EXE
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: npx electron-builder --win portable --x64 --publish never --config electron-builder.yml
+      - name: Build single standalone Tauri portable EXE (~17 MB)
+        run: npx --yes @tauri-apps/cli@2 build --no-bundle
 
-      - name: Report EXE size
+      - name: Prepare portable release EXE and report size
         shell: pwsh
         run: |
-          $exe = Get-Item "release/PhotoLab-Focal-Match-v1.0-Portable.exe"
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          $src = "src-tauri/target/release/photolab-focal-match.exe"
+          $dst = "release/PhotoLab-Focal-Match-v1.0-Portable.exe"
+          if (-not (Test-Path $src)) {
+            Write-Error "Compiled Tauri EXE not found at $src"
+            exit 1
+          }
+          Copy-Item -Force $src $dst
+          $exe = Get-Item $dst
           $mb = [math]::Round($exe.Length / 1MB, 2)
           Write-Host "Built $($exe.Name) ($mb MB)"
-          "Built **$($exe.Name)** ($mb MB) — single-file offline Windows x64 portable executable." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          "Built **$($exe.Name)** ($mb MB) — single-file offline Windows x64 portable executable (uses built-in Edge WebView2)." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
 
       - name: Upload Portable EXE Artifact
         uses: actions/upload-artifact@v4

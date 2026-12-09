@@ -190,20 +190,32 @@ function encodeICO(pngBuffers) {
   return Buffer.concat([header, ...dirEntries, ...pngBuffers.map((p) => p.data)]);
 }
 
-const buildDir = path.resolve(__dirname, '..', 'build');
+const tauriIconsDir = path.resolve(__dirname, '..', 'src-tauri', 'icons');
 fs.mkdirSync(publicDir, { recursive: true });
-fs.mkdirSync(buildDir, { recursive: true });
+fs.mkdirSync(tauriIconsDir, { recursive: true });
 
-fs.writeFileSync(path.join(publicDir, 'pwa-192x192.png'), renderFocalIcon(192, false));
-fs.writeFileSync(path.join(publicDir, 'pwa-512x512.png'), renderFocalIcon(512, false));
-fs.writeFileSync(path.join(publicDir, 'pwa-maskable-512x512.png'), renderFocalIcon(512, true));
-fs.writeFileSync(path.join(publicDir, 'apple-touch-icon.png'), renderFocalIcon(180, false));
+const png32 = renderFocalIcon(32, false);
+const png64 = renderFocalIcon(64, false);
+const png128 = renderFocalIcon(128, false);
+const png180 = renderFocalIcon(180, false);
+const png192 = renderFocalIcon(192, false);
+const png256 = renderFocalIcon(256, false);
+const png512 = renderFocalIcon(512, false);
+const pngMaskable512 = renderFocalIcon(512, true);
+
+fs.writeFileSync(path.join(publicDir, 'pwa-192x192.png'), png192);
+fs.writeFileSync(path.join(publicDir, 'pwa-512x512.png'), png512);
+fs.writeFileSync(path.join(publicDir, 'pwa-maskable-512x512.png'), pngMaskable512);
+fs.writeFileSync(path.join(publicDir, 'apple-touch-icon.png'), png180);
 
 const icoBuffer = encodeICO([
-  { size: 256, data: renderFocalIcon(256, false) },
-  { size: 64, data: renderFocalIcon(64, false) },
-  { size: 32, data: renderFocalIcon(32, false) },
+  { size: 256, data: png256 },
+  { size: 64, data: png64 },
+  { size: 32, data: png32 },
 ]);
-fs.writeFileSync(path.join(buildDir, 'icon.ico'), icoBuffer);
+fs.writeFileSync(path.join(tauriIconsDir, 'icon.ico'), icoBuffer);
+fs.writeFileSync(path.join(tauriIconsDir, 'icon.png'), png512);
+fs.writeFileSync(path.join(tauriIconsDir, '128x128.png'), png128);
+fs.writeFileSync(path.join(tauriIconsDir, '32x32.png'), png32);
 
-console.log('Generated PWA PNG icons in public/ and Windows icon in build/icon.ico');
+console.log('Generated PWA PNG icons in public/ and Tauri Windows icons in src-tauri/icons/');

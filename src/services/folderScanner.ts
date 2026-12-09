@@ -4,6 +4,7 @@ import type {
   StagedFolderSelection,
   StagedTargetFile,
 } from '../types/face';
+import {getDesktopBridge} from './desktopBridge';
 
 const SUPPORTED_EXTENSIONS = new Set(['jpg', 'jpeg', 'png', 'webp', 'bmp']);
 
@@ -84,26 +85,26 @@ function mimeFromName(filename: string): string {
 }
 
 /**
- * Selects a local folder natively via Electron IPC (preferred on Windows portable .exe)
+ * Selects a local folder natively via Tauri v2 IPC (preferred on Windows portable .exe)
  * or Browser File System Access API. Throws 'FALLBACK_REQUIRED' when browser input fallback is needed.
  */
 export async function selectAndDiscoverTargetFolder(): Promise<StagedFolderSelection | null> {
-  // 1. Native Windows/Desktop Electron IPC (lazy filesystem reads, real permission errors)
-  const desktop = window.focalMatchDesktop;
-  if (desktop?.isElectron) {
+  // 1. Native Windows/Desktop IPC (lazy filesystem reads, real permission errors)
+  const desktop = getDesktopBridge();
+  if (desktop?.isDesktop) {
     const picked = await desktop.selectFolder();
     if (!picked) return null;
 
     const walked = await desktop.walkDirectory(picked.rootPath);
     const files: StagedTargetFile[] = walked.files.map((f, idx) => ({
-      id: `el-${idx}-${f.size}-${f.lastModified}`,
+      id: `dt-${idx}-${f.size}-${f.lastModified}`,
       name: f.name,
       relativePath: f.relativePath,
       fullPath: f.fullPath,
       folderPath: f.folderPath,
       size: f.size,
       lastModified: f.lastModified,
-      source: 'electron',
+      source: 'desktop',
     }));
 
     const discoveryIssues: ScanIntegrityIssue[] = walked.issues.map((iss) => ({
@@ -321,8 +322,9 @@ async function computeSha256Hex(buffer: ArrayBuffer): Promise<string> {
 export async function readTargetFileWithHash(
   target: StagedTargetFile
 ): Promise<{blob: Blob; sha256: string}> {
-  if (target.source === 'electron' && window.focalMatchDesktop?.readFileWithHash) {
-    const res = await window.focalMatchDesktop.readFileWithHash(target.fullPath);
+  const desktop = getDesktopBridge();
+  if (target.source === 'desktop' && desktop?.readFileWithHash) {
+    const res = await desktop.readFileWithHash(target.fullPath);
     const bytes = new Uint8Array(res.bytes);
     const blob = new Blob([bytes], {type: mimeFromName(target.name)});
     return {blob, sha256: res.sha256};
@@ -341,8 +343,9 @@ export async function readTargetFileWithHash(
  * Resolves the original full-resolution Blob on demand for Lightbox preview, face cropping, or ZIP export.
  */
 export async function resolvePhotoBlob(photo: ScannedPhoto): Promise<Blob> {
-  if (photo.source === 'electron' && window.focalMatchDesktop?.readFileWithHash) {
-    const res = await window.focalMatchDesktop.readFileWithHash(photo.fullPath);
+  const desktop = getDesktopBridge();
+  if (photo.source === 'desktop' && desktop?.readFileWithHash) {
+    const res = await desktop.readFileWithHash(photo.fullPath);
     return new Blob([new Uint8Array(res.bytes)], {type: mimeFromName(photo.name)});
   }
   if (photo.fileHandle) {

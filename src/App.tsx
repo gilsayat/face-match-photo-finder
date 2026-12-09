@@ -9,6 +9,7 @@ import {
   getCachedEmbeddingsByHash,
   setCachedEmbeddingsByHash,
 } from './services/descriptorCache';
+import {getDesktopBridge} from './services/desktopBridge';
 import {
   analyzeReferencePhoto,
   distanceToSimilarityScore,
@@ -767,8 +768,8 @@ export function App() {
 
   const handleOpenOriginal = useCallback(
     async (result: EvaluatedPhotoResult) => {
-      const desktop = window.focalMatchDesktop;
-      if (desktop?.isElectron && result.photo.source === 'electron') {
+      const desktop = getDesktopBridge();
+      if (desktop?.isDesktop && result.photo.source === 'desktop') {
         const res = await desktop.openOriginalPhoto(result.photo.fullPath);
         if (!res.ok) {
           showToast(res.error || 'Could not open original file');
@@ -782,8 +783,8 @@ export function App() {
 
   const handleOpenFolder = useCallback(
     async (result: EvaluatedPhotoResult) => {
-      const desktop = window.focalMatchDesktop;
-      if (desktop?.isElectron && result.photo.source === 'electron') {
+      const desktop = getDesktopBridge();
+      if (desktop?.isDesktop && result.photo.source === 'desktop') {
         const res = await desktop.openContainingFolder(result.photo.fullPath);
         if (!res.ok) {
           showToast(res.error || 'Could not open containing folder');

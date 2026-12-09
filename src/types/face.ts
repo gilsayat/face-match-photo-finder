@@ -57,7 +57,7 @@ export interface StagedTargetFile {
   folderPath: string;
   size: number;
   lastModified: number;
-  source: 'electron' | 'web';
+  source: 'desktop' | 'web';
   file?: File;
   fileHandle?: FileSystemFileHandle;
 }
@@ -84,7 +84,7 @@ export interface ScannedPhoto {
   thumbnailUrl: string;
   faces: IndexedFace[];
   fromCache: boolean;
-  source: 'electron' | 'web';
+  source: 'desktop' | 'web';
   file?: File;
   fileHandle?: FileSystemFileHandle;
   status: 'indexed' | 'unreadable' | 'error';
@@ -153,7 +153,7 @@ export interface ScanProgress {
   backend: string;
 }
 
-export interface ElectronWalkResult {
+export interface DesktopWalkResult {
   rootPath: string;
   rootName: string;
   folderCount: number;
@@ -174,10 +174,10 @@ export interface ElectronWalkResult {
 }
 
 export interface FocalMatchDesktopBridge {
-  isElectron: boolean;
-  platform: string;
+  isDesktop: boolean;
+  runtime: 'tauri' | 'electron';
   selectFolder: () => Promise<{rootPath: string; rootName: string} | null>;
-  walkDirectory: (rootPath: string) => Promise<ElectronWalkResult>;
+  walkDirectory: (rootPath: string) => Promise<DesktopWalkResult>;
   readFileWithHash: (
     fullPath: string
   ) => Promise<{bytes: Uint8Array; sha256: string}>;
