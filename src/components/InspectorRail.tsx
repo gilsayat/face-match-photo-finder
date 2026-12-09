@@ -60,6 +60,27 @@ function qualityTextColor(label: FaceQualityLabel): string {
   }
 }
 
+function formatScanSpeed(photosPerSec: number): string {
+  if (photosPerSec >= 100) {
+    return `${Math.round(photosPerSec).toLocaleString()} photos/sec`;
+  }
+  return `${photosPerSec.toFixed(1)} photos/sec`;
+}
+
+function formatCompactDuration(totalSeconds: number): string {
+  const safeSec = Math.max(0, totalSeconds);
+  if (safeSec < 1) return '< 1s';
+  const rounded = Math.round(safeSec);
+  if (rounded < 60) return `${rounded}s`;
+  const hours = Math.floor(rounded / 3600);
+  const mins = Math.floor((rounded % 3600) / 60);
+  const secs = rounded % 60;
+  if (hours > 0) {
+    return `${hours}h ${String(mins).padStart(2, '0')}m`;
+  }
+  return `${mins}m ${String(secs).padStart(2, '0')}s`;
+}
+
 export const InspectorRail: React.FC<InspectorRailProps> = ({
   reference,
   isAnalyzingRef,
@@ -104,10 +125,12 @@ export const InspectorRail: React.FC<InspectorRailProps> = ({
     !isAnalyzingRef &&
     !isDiscoveringFolder;
 
-  const progressPct =
+  const progressRatio =
     scanProgress.total > 0
-      ? Math.min(100, Math.round((scanProgress.processed / scanProgress.total) * 100))
+      ? Math.min(1, Math.max(0, scanProgress.processed / scanProgress.total))
       : 0;
+  const progressPctFloat = progressRatio * 100;
+  const progressPct = Math.round(progressPctFloat);
 
   const totalMatches = scanProgress.highMatches + scanProgress.reviewMatches;
 
@@ -137,16 +160,16 @@ export const InspectorRail: React.FC<InspectorRailProps> = ({
       {/* STEP 1: REFERENCE PHOTO & SINGLE-FACE SELECTION */}
       <section className="p-4 border-b border-[#222731]">
         <div className="flex items-center justify-between gap-2 mb-2.5">
-          <h2 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#9AA2B1]">
-            1. Reference Photo
+          <h2 className="text-[11px] font-semibold uppercase tracking-[0.06em] text-[#9AA2B1] whitespace-nowrap">
+            1. Reference
           </h2>
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={onPasteReference}
               disabled={isActiveRun || isAnalyzingRef}
               title="Paste image from clipboard (Ctrl+V)"
-              className="inline-flex items-center gap-1 text-[11px] text-[#9AA2B1] hover:text-[#E5A93C] disabled:opacity-40 transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1 text-[11px] text-[#9AA2B1] hover:text-[#E5A93C] disabled:opacity-40 transition-colors cursor-pointer whitespace-nowrap"
             >
               <ClipboardPaste className="w-3 h-3" />
               Paste
@@ -156,7 +179,7 @@ export const InspectorRail: React.FC<InspectorRailProps> = ({
                 type="button"
                 onClick={onClearReference}
                 disabled={isActiveRun}
-                className="text-[11px] text-[#697282] hover:text-[#F3F4F6] disabled:opacity-40 transition-colors cursor-pointer"
+                className="text-[11px] text-[#697282] hover:text-[#F3F4F6] disabled:opacity-40 transition-colors cursor-pointer whitespace-nowrap"
               >
                 Replace
               </button>
@@ -546,16 +569,87 @@ export const InspectorRail: React.FC<InspectorRailProps> = ({
                     ? 'Search cancelled'
                     : 'Search complete'}
             </span>
-            <span className="font-mono text-[#E5A93C] tabular-nums">{progressPct}%</span>
+            <span
+              className={`font-mono tabular-nums ${
+                scanProgress.status === 'completed'
+                  ? 'text-[#6EE7B7]'
+                  : isPaused
+                    ? 'text-[#9AA2B1]'
+                    : 'text-[#E5A93C]'
+              }`}
+            >
+              {progressPct}%
+            </span>
           </div>
 
-          <div className="h-1.5 w-full rounded-full bg-[#1D2129] overflow-hidden">
+          <div
+            role="progressbar"
+            aria-label="Folder scan progress"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={progressPct}
+            className="relative h-2 w-full rounded-full bg-[#1D2129] border border-[#272C36]/80 overflow-hidden"
+          >
+            {/* Subtle warmup sweep while the first batch is still decoding */}
+            {isScanning && progressRatio === 0 && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 overflow-hidden"
+              >
+                <div className="scan-progress-sheen-warmup h-full w-1/2" />
+              </div>
+            )}
+
+            {/* GPU-composited smooth fill */}
             <div
-              className={`h-full transition-all duration-150 ${
-                isPaused ? 'bg-[#9AA2B1]' : 'bg-[#E5A93C]'
+              className={`scan-progress-fill h-full w-full origin-left rounded-full ${
+                isPaused
+                  ? 'bg-[#9AA2B1]'
+                  : scanProgress.status === 'completed'
+                    ? 'bg-[#34D399]'
+                    : 'bg-[#E5A93C]'
               }`}
-              style={{width: `${progressPct}%`}}
+              style={{transform: `scaleX(${progressRatio})`}}
             />
+
+            {/* Subtle moving sheen clipped strictly to the filled bar width while scanning */}
+            {isScanning && progressRatio > 0 && progressRatio < 1 && (
+              <div
+                aria-hidden="true"
+                className="scan-progress-sheen-clip pointer-events-none absolute inset-0 overflow-hidden"
+                style={{
+                  clipPath: `inset(0 ${(100 - progressPctFloat).toFixed(2)}% 0 0 round 9999px)`,
+                }}
+              >
+                <div className="scan-progress-sheen h-full w-1/2" />
+              </div>
+            )}
+          </div>
+
+          {/* Live speed & ETA telemetry line */}
+          <div className="flex items-center justify-between gap-2 text-[10px] font-mono tabular-nums">
+            <span className="text-[#F3F4F6] whitespace-nowrap truncate">
+              {isScanning || isPaused
+                ? scanProgress.photosPerSec !== null
+                  ? formatScanSpeed(scanProgress.photosPerSec)
+                  : 'Warming up...'
+                : scanProgress.photosPerSec !== null
+                  ? `Avg ${formatScanSpeed(scanProgress.photosPerSec)}`
+                  : '0.0 photos/sec'}
+            </span>
+            <span className="text-[#9AA2B1] whitespace-nowrap shrink-0">
+              {isScanning
+                ? scanProgress.etaSeconds !== null
+                  ? `~${formatCompactDuration(scanProgress.etaSeconds)} left`
+                  : scanProgress.processed > 0
+                    ? 'Finishing...'
+                    : 'Estimating...'
+                : isPaused
+                  ? 'Paused'
+                  : scanProgress.status === 'cancelled'
+                    ? `Stopped · ${formatCompactDuration(scanProgress.elapsedMs / 1000)}`
+                    : `Done in ${formatCompactDuration(scanProgress.elapsedMs / 1000)}`}
+            </span>
           </div>
 
           {scanProgress.currentFile && isActiveRun && (

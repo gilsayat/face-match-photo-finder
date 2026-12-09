@@ -97,8 +97,11 @@ export async function ensureFaceModelsLoaded(
   }
 }
 
-async function detectAllFacesWithCpuFallback(canvas: HTMLCanvasElement) {
-  const options = new faceapi.SsdMobilenetv1Options({minConfidence: MIN_FACE_CONFIDENCE});
+async function detectAllFacesWithCpuFallback(
+  canvas: HTMLCanvasElement,
+  minConfidence = MIN_FACE_CONFIDENCE
+) {
+  const options = new faceapi.SsdMobilenetv1Options({minConfidence});
   try {
     return await faceapi
       .detectAllFaces(canvas, options)
@@ -159,6 +162,119 @@ function drawScaledCanvas(
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
   }
   return {canvas, scale};
+}
+
+/**
+ * Builds an enhanced recovery canvas for small, tightly cropped, or soft-focus
+ * reference photos: gentle bicubic upscaling, 14% ImageNet-mean mid-gray border
+ * padding (so tight ID edges don't clip SSD anchor boxes), subtle contrast
+ * normalization, and a fast 3x3 unsharp mask.
+ */
+function drawEnhancedReferenceCanvas(img: HTMLImageElement): {
+  canvas: HTMLCanvasElement;
+  scale: number;
+  padX: number;
+  padY: number;
+} {
+  const naturalWidth = img.naturalWidth || img.width;
+  const naturalHeight = img.naturalHeight || img.height;
+  const longest = Math.max(naturalWidth, naturalHeight);
+
+  let scale = 1;
+  if (longest < 640) {
+    scale = Math.min(3, 640 / Math.max(1, longest));
+  } else if (longest > 1400) {
+    scale = 1400 / longest;
+  }
+
+  const drawW = Math.max(1, Math.round(naturalWidth * scale));
+  const drawH = Math.max(1, Math.round(naturalHeight * scale));
+  const padX = Math.max(24, Math.round(drawW * 0.14));
+  const padY = Math.max(24, Math.round(drawH * 0.14));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = drawW + padX * 2;
+  canvas.height = drawH + padY * 2;
+  const ctx = canvas.getContext('2d', {willReadFrequently: true});
+  if (ctx) {
+    ctx.fillStyle = '#808080';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, padX, padY, drawW, drawH);
+
+    // Apply mild contrast normalization + 3x3 unsharp mask to the image region only
+    try {
+      const imgData = ctx.getImageData(padX, padY, drawW, drawH);
+      const src = imgData.data;
+      const out = new Uint8ClampedArray(src.length);
+
+      // Compute 2nd–98th percentile luminance range for gentle contrast restoration
+      const hist = new Uint32Array(256);
+      const totalPixels = drawW * drawH;
+      for (let i = 0; i < src.length; i += 4) {
+        const lum = Math.min(255, Math.round(0.299 * src[i] + 0.587 * src[i + 1] + 0.114 * src[i + 2]));
+        hist[lum] += 1;
+      }
+      let lo = 0;
+      let hi = 255;
+      let acc = 0;
+      for (let v = 0; v < 256; v++) {
+        acc += hist[v];
+        if (acc >= totalPixels * 0.02) {
+          lo = v;
+          break;
+        }
+      }
+      acc = 0;
+      for (let v = 255; v >= 0; v--) {
+        acc += hist[v];
+        if (acc >= totalPixels * 0.02) {
+          hi = v;
+          break;
+        }
+      }
+      const span = Math.max(32, hi - lo);
+      const stretchBlend = span < 210 ? 0.35 : 0;
+
+      const sharpenedAmount = 0.65;
+      const rowStride = drawW * 4;
+
+      for (let y = 0; y < drawH; y++) {
+        for (let x = 0; x < drawW; x++) {
+          const idx = y * rowStride + x * 4;
+          const isBorder = y === 0 || y === drawH - 1 || x === 0 || x === drawW - 1;
+
+          for (let c = 0; c < 3; c++) {
+            const center = src[idx + c];
+            let val = center;
+            if (!isBorder) {
+              const avgNeighbors =
+                (src[idx - rowStride + c] +
+                  src[idx + rowStride + c] +
+                  src[idx - 4 + c] +
+                  src[idx + 4 + c]) *
+                0.25;
+              val = center + (center - avgNeighbors) * sharpenedAmount;
+            }
+            if (stretchBlend > 0) {
+              const stretched = ((val - lo) / span) * 255;
+              val = val * (1 - stretchBlend) + stretched * stretchBlend;
+            }
+            out[idx + c] = Math.max(0, Math.min(255, Math.round(val)));
+          }
+          out[idx + 3] = src[idx + 3];
+        }
+      }
+
+      imgData.data.set(out);
+      ctx.putImageData(imgData, padX, padY);
+    } catch {
+      // Keep cleanly upscaled & padded canvas if pixel manipulation is unavailable
+    }
+  }
+
+  return {canvas, scale, padX, padY};
 }
 
 export function createThumbnailDataUrl(img: HTMLImageElement, maxWidth = 320): string {
@@ -235,16 +351,24 @@ interface RawFaceDetectionShape {
  * Filters out pareidolia false positives (e.g., moons, lamps, clocks, bokeh)
  * by validating detection confidence, box geometry, and 68-point facial anatomy.
  */
-function isValidHumanFaceDetection(det: RawFaceDetectionShape, scale: number): boolean {
-  if (det.detection.score < MIN_FACE_CONFIDENCE) return false;
+function isValidHumanFaceDetection(
+  det: RawFaceDetectionShape,
+  scale: number,
+  minConfidence = MIN_FACE_CONFIDENCE,
+  relaxed = false
+): boolean {
+  if (det.detection.score < minConfidence) return false;
 
   const rawBox = det.detection.box;
   const natW = rawBox.width / scale;
   const natH = rawBox.height / scale;
-  if (natW < MIN_FACE_PIXELS || natH < MIN_FACE_PIXELS) return false;
+  const minPx = relaxed ? 18 : MIN_FACE_PIXELS;
+  if (natW < minPx || natH < minPx) return false;
 
   const aspect = rawBox.width / Math.max(1, rawBox.height);
-  if (aspect < 0.55 || aspect > 1.75) return false;
+  if (relaxed ? aspect < 0.45 || aspect > 2.0 : aspect < 0.55 || aspect > 1.75) {
+    return false;
+  }
 
   const leftEyePts = det.landmarks.getLeftEye();
   const rightEyePts = det.landmarks.getRightEye();
@@ -264,8 +388,9 @@ function isValidHumanFaceDetection(det: RawFaceDetectionShape, scale: number): b
   const nose = centroid(nosePts);
   const mouth = centroid(mouthPts);
 
-  const padX = rawBox.width * 0.15;
-  const padY = rawBox.height * 0.15;
+  const padFactor = relaxed ? 0.25 : 0.15;
+  const padX = rawBox.width * padFactor;
+  const padY = rawBox.height * padFactor;
   const inBox = (p: Point2D) =>
     p.x >= rawBox.x - padX &&
     p.x <= rawBox.x + rawBox.width + padX &&
@@ -278,14 +403,18 @@ function isValidHumanFaceDetection(det: RawFaceDetectionShape, scale: number): b
 
   if (leftEye.x >= rightEye.x) return false;
   const eyeDist = Math.hypot(rightEye.x - leftEye.x, rightEye.y - leftEye.y);
-  if (eyeDist < rawBox.width * 0.14 || eyeDist > rawBox.width * 0.85) {
+  if (
+    relaxed
+      ? eyeDist < rawBox.width * 0.1 || eyeDist > rawBox.width * 0.92
+      : eyeDist < rawBox.width * 0.14 || eyeDist > rawBox.width * 0.85
+  ) {
     return false;
   }
 
   const avgEyeY = (leftEye.y + rightEye.y) / 2;
-  if (mouth.y - avgEyeY < rawBox.height * 0.18) return false;
-  if (nose.y < avgEyeY - rawBox.height * 0.04) return false;
-  if (nose.y > mouth.y + rawBox.height * 0.04) return false;
+  if (mouth.y - avgEyeY < rawBox.height * (relaxed ? 0.12 : 0.18)) return false;
+  if (nose.y < avgEyeY - rawBox.height * (relaxed ? 0.08 : 0.04)) return false;
+  if (nose.y > mouth.y + rawBox.height * (relaxed ? 0.08 : 0.04)) return false;
 
   let minMouthX = Infinity;
   let maxMouthX = -Infinity;
@@ -293,9 +422,23 @@ function isValidHumanFaceDetection(det: RawFaceDetectionShape, scale: number): b
     if (p.x < minMouthX) minMouthX = p.x;
     if (p.x > maxMouthX) maxMouthX = p.x;
   }
-  if (maxMouthX - minMouthX < rawBox.width * 0.12) return false;
+  if (maxMouthX - minMouthX < rawBox.width * (relaxed ? 0.08 : 0.12)) return false;
 
   return true;
+}
+
+function hasBasicFacialOrder(det: RawFaceDetectionShape): boolean {
+  const leftEyePts = det.landmarks.getLeftEye();
+  const rightEyePts = det.landmarks.getRightEye();
+  const mouthPts = det.landmarks.getMouth();
+  if (leftEyePts.length === 0 || rightEyePts.length === 0 || mouthPts.length === 0) {
+    return false;
+  }
+  const leftEye = centroid(leftEyePts);
+  const rightEye = centroid(rightEyePts);
+  const mouth = centroid(mouthPts);
+  const avgEyeY = (leftEye.y + rightEye.y) / 2;
+  return leftEye.x < rightEye.x && mouth.y > avgEyeY;
 }
 
 /**
@@ -437,13 +580,48 @@ export async function analyzeReferencePhoto(file: File): Promise<{
 }> {
   await ensureFaceModelsLoaded();
   const {img, objectUrl} = await loadImageElement(file, file.name);
-  const {canvas, scale} = drawScaledCanvas(img, 1400);
 
-  const rawDetections = await detectAllFacesWithCpuFallback(canvas);
+  // Pass 1: Standard high-precision detection on original reference proportions
+  const pass1 = drawScaledCanvas(img, 1400);
+  let activeCanvas = pass1.canvas;
+  let activeScale = pass1.scale;
+  let activePadX = 0;
+  let activePadY = 0;
+  let usedRecovery = false;
 
-  const validDetections = rawDetections.filter((det) =>
-    isValidHumanFaceDetection(det, scale)
+  const pass1Raw = await detectAllFacesWithCpuFallback(pass1.canvas, 0.45);
+  let validDetections = pass1Raw.filter((det) =>
+    isValidHumanFaceDetection(det, pass1.scale, 0.45, false)
   );
+
+  // Pass 2 & Pass 3: Automatic soft-focus / small-crop / tight-ID recovery
+  if (validDetections.length === 0) {
+    const enhanced = drawEnhancedReferenceCanvas(img);
+    activeCanvas = enhanced.canvas;
+    activeScale = enhanced.scale;
+    activePadX = enhanced.padX;
+    activePadY = enhanced.padY;
+
+    const pass2Raw = await detectAllFacesWithCpuFallback(enhanced.canvas, 0.25);
+    validDetections = pass2Raw.filter((det) =>
+      isValidHumanFaceDetection(det, enhanced.scale, 0.25, true)
+    );
+
+    if (validDetections.length > 0) {
+      usedRecovery = true;
+    } else {
+      // Pass 3: Deep soft-focus fallback for heavily blurred or low-res ID crops
+      const pass3Raw = await detectAllFacesWithCpuFallback(enhanced.canvas, 0.16);
+      const basicCandidates = pass3Raw
+        .filter((det) => hasBasicFacialOrder(det))
+        .sort((a, b) => b.detection.score - a.detection.score);
+
+      if (basicCandidates.length > 0) {
+        validDetections = [basicCandidates[0]];
+        usedRecovery = true;
+      }
+    }
+  }
 
   // Sort detected faces left-to-right so numbering matches visual layout
   const sorted = [...validDetections].sort(
@@ -452,13 +630,30 @@ export async function analyzeReferencePhoto(file: File): Promise<{
 
   const faces: DetectedFace[] = sorted.map((det, idx) => {
     const rawBox = det.detection.box;
-    const box: FaceBox = {
-      x: rawBox.x / scale,
-      y: rawBox.y / scale,
-      width: rawBox.width / scale,
-      height: rawBox.height / scale,
-    };
-    const quality = assessFaceQuality(canvas, det, scale);
+    const rawX = (rawBox.x - activePadX) / activeScale;
+    const rawY = (rawBox.y - activePadY) / activeScale;
+    const x = Math.max(0, Math.min(img.naturalWidth - 1, rawX));
+    const y = Math.max(0, Math.min(img.naturalHeight - 1, rawY));
+    const width = Math.max(
+      1,
+      Math.min(img.naturalWidth - x, rawBox.width / activeScale)
+    );
+    const height = Math.max(
+      1,
+      Math.min(img.naturalHeight - y, rawBox.height / activeScale)
+    );
+    const box: FaceBox = {x, y, width, height};
+    const quality = assessFaceQuality(activeCanvas, det, activeScale);
+    if (usedRecovery) {
+      quality.notes = [
+        'Soft-focus recovery',
+        ...quality.notes.filter((n) => n !== 'Clear frontal'),
+      ];
+      if (quality.label === 'Good') {
+        quality.label = 'Fair';
+      }
+    }
+
     return {
       id: `ref-face-${idx + 1}`,
       index: idx + 1,

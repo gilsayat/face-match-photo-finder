@@ -12,9 +12,16 @@ export const TopBar: React.FC = () => {
         <a
           href="#workspace"
           onClick={(e) => e.preventDefault()}
-          className="font-display text-sm font-semibold tracking-tight text-[#F3F4F6] whitespace-nowrap shrink-0"
+          className="inline-flex items-center gap-2 font-display text-sm font-semibold tracking-tight text-[#F3F4F6] whitespace-nowrap shrink-0"
         >
-          PhotoLab Focal Match v1.0
+          <img
+            src="./app-icon.png"
+            alt=""
+            aria-hidden="true"
+            draggable={false}
+            className="w-5 h-5 object-contain shrink-0 select-none"
+          />
+          <span>PhotoLab Focal Match v1.0</span>
         </a>
 
         <div className="flex items-center shrink-0">

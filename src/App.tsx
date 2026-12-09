@@ -57,6 +57,9 @@ const INITIAL_PROGRESS: ScanProgress = {
   currentFile: '',
   status: 'idle',
   backend: 'webgl',
+  photosPerSec: null,
+  etaSeconds: null,
+  elapsedMs: 0,
 };
 
 let runtimeIssueSeq = 0;
@@ -113,11 +116,14 @@ export function App() {
   const [lightboxPhotoId, setLightboxPhotoId] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  // Refs for pause/resume/cancel and hidden fallback folder input
+  // Refs for pause/resume/cancel, active scan telemetry clock, and hidden fallback folder input
   const fallbackFolderInputRef = useRef<HTMLInputElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const isPausedRef = useRef(false);
   const resumeResolverRef = useRef<(() => void) | null>(null);
+  const pausedAtRef = useRef<number | null>(null);
+  const accumulatedPauseMsRef = useRef<number>(0);
+  const rollingSamplesRef = useRef<Array<{t: number; count: number}>>([]);
   const toastTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback((message: string) => {
@@ -539,13 +545,26 @@ export function App() {
   }, []);
 
   const handlePauseScan = useCallback(() => {
-    isPausedRef.current = true;
+    if (!isPausedRef.current) {
+      isPausedRef.current = true;
+      pausedAtRef.current = performance.now();
+    }
     setScanProgress((prev) =>
-      prev.status === 'scanning' ? {...prev, status: 'paused'} : prev
+      prev.status === 'scanning' ? {...prev, status: 'paused', etaSeconds: null} : prev
     );
   }, []);
 
   const handleResumeScan = useCallback(() => {
+    if (pausedAtRef.current !== null) {
+      const pauseDelta = Math.max(0, performance.now() - pausedAtRef.current);
+      accumulatedPauseMsRef.current += pauseDelta;
+      // Shift rolling window timestamps forward by pauseDelta so pause duration never skews live speed
+      rollingSamplesRef.current = rollingSamplesRef.current.map((sample) => ({
+        t: sample.t + pauseDelta,
+        count: sample.count,
+      }));
+      pausedAtRef.current = null;
+    }
     isPausedRef.current = false;
     setScanProgress((prev) =>
       prev.status === 'paused' ? {...prev, status: 'scanning'} : prev
@@ -556,6 +575,10 @@ export function App() {
   }, []);
 
   const handleCancelScan = useCallback(() => {
+    if (pausedAtRef.current !== null) {
+      accumulatedPauseMsRef.current += Math.max(0, performance.now() - pausedAtRef.current);
+      pausedAtRef.current = null;
+    }
     isPausedRef.current = false;
     abortControllerRef.current?.abort();
     const resolver = resumeResolverRef.current;
@@ -577,6 +600,14 @@ export function App() {
     const files = stagedFolder.files;
     const baseIssues = [...stagedFolder.discoveryIssues];
 
+    const startedAt = performance.now();
+    pausedAtRef.current = null;
+    accumulatedPauseMsRef.current = 0;
+    rollingSamplesRef.current = [{t: startedAt, count: 0}];
+    let smoothedSpeed: number | null = null;
+    const ROLLING_WINDOW_MS = 5000;
+    const SPEED_EMA_ALPHA = 0.35;
+
     setScannedPhotos([]);
     setSelectedIds(new Set());
     setReviewDecisions({});
@@ -593,6 +624,9 @@ export function App() {
       currentFile: files[0]?.relativePath ?? '',
       status: 'scanning',
       backend,
+      photosPerSec: null,
+      etaSeconds: null,
+      elapsedMs: 0,
     });
 
     const seenHashes = new Map<string, string>();
@@ -746,6 +780,41 @@ export function App() {
         setIntegrityIssues((prev) => [...prev, ...newIssues]);
       }
 
+      const now = performance.now();
+      const currentPausedMs =
+        accumulatedPauseMsRef.current +
+        (pausedAtRef.current !== null ? Math.max(0, now - pausedAtRef.current) : 0);
+      const activeElapsedMs = Math.max(1, now - startedAt - currentPausedMs);
+
+      const samples = rollingSamplesRef.current;
+      samples.push({t: now, count: processed});
+      while (samples.length > 2 && now - samples[1].t > ROLLING_WINDOW_MS) {
+        samples.shift();
+      }
+
+      const anchor = samples[0];
+      const windowMs = now - anchor.t;
+      const windowCount = processed - anchor.count;
+      let instantRate: number | null = null;
+      if (windowMs >= 120 && windowCount > 0) {
+        instantRate = windowCount / (windowMs / 1000);
+      } else if (activeElapsedMs >= 150 && processed > 0) {
+        instantRate = processed / (activeElapsedMs / 1000);
+      }
+
+      if (instantRate !== null && Number.isFinite(instantRate) && instantRate > 0) {
+        smoothedSpeed =
+          smoothedSpeed === null
+            ? instantRate
+            : SPEED_EMA_ALPHA * instantRate + (1 - SPEED_EMA_ALPHA) * smoothedSpeed;
+      }
+
+      const remaining = Math.max(0, files.length - processed);
+      const etaSeconds =
+        !isPausedRef.current && smoothedSpeed !== null && smoothedSpeed > 0.01 && remaining > 0
+          ? remaining / smoothedSpeed
+          : null;
+
       setScanProgress({
         total: files.length,
         processed,
@@ -757,6 +826,9 @@ export function App() {
         currentFile: batch[batch.length - 1]?.relativePath ?? '',
         status: isPausedRef.current ? 'paused' : 'scanning',
         backend,
+        photosPerSec: smoothedSpeed,
+        etaSeconds,
+        elapsedMs: activeElapsedMs,
       });
 
       // Yield briefly to keep UI responsive on large collections
@@ -764,6 +836,13 @@ export function App() {
     }
 
     const cancelled = controller.signal.aborted;
+    const endNow = performance.now();
+    const totalPausedMs =
+      accumulatedPauseMsRef.current +
+      (pausedAtRef.current !== null ? Math.max(0, endNow - pausedAtRef.current) : 0);
+    const finalElapsedMs = Math.max(1, endNow - startedAt - totalPausedMs);
+    const averageSpeed = processed > 0 ? processed / (finalElapsedMs / 1000) : null;
+
     setScanProgress((prev) => ({
       ...prev,
       processed,
@@ -774,6 +853,9 @@ export function App() {
       issuesCount,
       currentFile: '',
       status: cancelled ? 'cancelled' : 'completed',
+      photosPerSec: averageSpeed,
+      etaSeconds: null,
+      elapsedMs: finalElapsedMs,
     }));
 
     showToast(

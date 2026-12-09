@@ -151,6 +151,9 @@ export interface ScanProgress {
   currentFile: string;
   status: ScanLifecycleStatus;
   backend: string;
+  photosPerSec: number | null;
+  etaSeconds: number | null;
+  elapsedMs: number;
 }
 
 export interface DesktopWalkResult {
