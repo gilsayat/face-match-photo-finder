@@ -45,6 +45,8 @@ interface InspectorRailProps {
   onPauseScan: () => void;
   onResumeScan: () => void;
   onCancelScan: () => void;
+  onClearAll: () => void;
+  canClearAll: boolean;
   onClearCache: () => void;
   onOpenIssuesTab: () => void;
 }
@@ -103,6 +105,8 @@ export const InspectorRail: React.FC<InspectorRailProps> = ({
   onPauseScan,
   onResumeScan,
   onCancelScan,
+  onClearAll,
+  canClearAll,
   onClearCache,
   onOpenIssuesTab,
 }) => {
@@ -157,6 +161,23 @@ export const InspectorRail: React.FC<InspectorRailProps> = ({
       aria-label="Reference and folder controls"
       className="w-[260px] xl:w-[304px] shrink-0 h-full border-r border-[#222731] bg-[#111317] flex flex-col overflow-y-auto"
     >
+      {/* SIDEBAR TOP UTILITY STRIP: ONE-CLICK CLEAR ALL */}
+      <div className="px-4 py-2.5 border-b border-[#222731] flex items-center justify-between gap-2 shrink-0">
+        <span className="text-[11px] font-medium text-[#9AA2B1] select-none whitespace-nowrap">
+          Search Controls
+        </span>
+        <button
+          type="button"
+          onClick={onClearAll}
+          disabled={!canClearAll}
+          title="Clear reference photo, target folder, and all search results"
+          className="inline-flex items-center gap-1 rounded border border-[#272C36] bg-[#16191F] px-2 py-1 text-[11px] font-medium text-[#9AA2B1] hover:border-[#3A4252] hover:bg-[#1D2129] hover:text-[#F3F4F6] disabled:opacity-35 disabled:hover:border-[#272C36] disabled:hover:bg-[#16191F] disabled:hover:text-[#9AA2B1] transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+        >
+          <RotateCcw className="w-3 h-3" />
+          Clear All
+        </button>
+      </div>
+
       {/* STEP 1: REFERENCE PHOTO & SINGLE-FACE SELECTION */}
       <section className="p-4 border-b border-[#222731]">
         <div className="flex items-center justify-between gap-2 mb-2.5">

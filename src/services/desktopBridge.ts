@@ -1,4 +1,8 @@
-import type {DesktopWalkResult, FocalMatchDesktopBridge} from '../types/face';
+import type {
+  DesktopWalkResult,
+  FocalMatchDesktopBridge,
+  RenameFileResult,
+} from '../types/face';
 
 interface TauriCoreGlobal {
   invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
@@ -118,6 +122,8 @@ export function getDesktopBridge(): FocalMatchDesktopBridge | null {
           invoke<{ok: boolean; error?: string}>('open_original_photo', {fullPath}),
         openContainingFolder: (fullPath: string) =>
           invoke<{ok: boolean; error?: string}>('open_containing_folder', {fullPath}),
+        renamePhotoFile: (fullPath: string, newStem: string) =>
+          invoke<RenameFileResult>('rename_photo_file', {fullPath, newStem}),
       };
     }
     return cachedTauriBridge;

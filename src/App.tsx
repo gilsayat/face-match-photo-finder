@@ -1,9 +1,9 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {InspectorRail} from './components/InspectorRail';
 import {LightboxModal} from './components/LightboxModal';
+import {RenameFileModal} from './components/RenameFileModal';
 import {ResultsLightTable} from './components/ResultsLightTable';
 import {ResultsToolbar} from './components/ResultsToolbar';
-import {TopBar} from './components/TopBar';
 import {
   clearDescriptorCache,
   getCachedEmbeddingsByHash,
@@ -27,11 +27,7 @@ import {
   readTargetFileWithHash,
   selectAndDiscoverTargetFolder,
 } from './services/folderScanner';
-import {
-  exportMatchesAsZip,
-  exportResultsAsCsv,
-  exportResultsAsJson,
-} from './services/zipExport';
+import {exportMatchesAsZip} from './services/zipExport';
 import type {
   CategoryFilter,
   EvaluatedPhotoResult,
@@ -108,17 +104,19 @@ export function App() {
   const [sortBy, setSortBy] = useState<SortOption>('similarity');
   const [viewMode, setViewMode] = useState<ViewMode>('list');
 
-  // Selection, lightbox, exports, toast
+  // Selection, lightbox, rename modal, exports, toast
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [preserveFolders, setPreserveFolders] = useState(true);
   const [isExportingZip, setIsExportingZip] = useState(false);
   const [zipProgress, setZipProgress] = useState(0);
   const [lightboxPhotoId, setLightboxPhotoId] = useState<string | null>(null);
+  const [renameTargetId, setRenameTargetId] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  // Refs for pause/resume/cancel, active scan telemetry clock, and hidden fallback folder input
+  // Refs for pause/resume/cancel, session reset guard, active scan telemetry clock, and hidden fallback folder input
   const fallbackFolderInputRef = useRef<HTMLInputElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const scanSessionRef = useRef<number>(0);
   const isPausedRef = useRef(false);
   const resumeResolverRef = useRef<(() => void) | null>(null);
   const pausedAtRef = useRef<number | null>(null);
@@ -278,10 +276,24 @@ export function App() {
   const activeLightboxResult: EvaluatedPhotoResult | null =
     lightboxIndex >= 0 ? visibleResults[lightboxIndex] : null;
 
+  const activeRenameResult: EvaluatedPhotoResult | null = useMemo(() => {
+    if (!renameTargetId) return null;
+    return evaluatedResults.find((r) => r.photo.id === renameTargetId) ?? null;
+  }, [renameTargetId, evaluatedResults]);
+
   const hasSessionData =
     scanProgress.status !== 'idle' ||
     scannedPhotos.length > 0 ||
     (categoryFilter === 'issues' && integrityIssues.length > 0);
+
+  const canClearAll = Boolean(
+    reference ||
+      refError ||
+      stagedFolder ||
+      scannedPhotos.length > 0 ||
+      integrityIssues.length > 0 ||
+      scanProgress.status !== 'idle'
+  );
 
   // STEP 1 HANDLERS
   const handleReferenceFile = useCallback(
@@ -586,17 +598,52 @@ export function App() {
     resolver?.();
   }, []);
 
+  const handleClearAll = useCallback(() => {
+    scanSessionRef.current += 1;
+    isPausedRef.current = false;
+    pausedAtRef.current = null;
+    accumulatedPauseMsRef.current = 0;
+    rollingSamplesRef.current = [];
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    const resolver = resumeResolverRef.current;
+    resumeResolverRef.current = null;
+    resolver?.();
+
+    setReference(null);
+    setRefError(null);
+    setIsAnalyzingRef(false);
+    setStagedFolder(null);
+    setScannedPhotos([]);
+    setIntegrityIssues([]);
+    setSelectedIds(new Set());
+    setReviewDecisions({});
+    setSearchQuery('');
+    setCategoryFilter('matches');
+    setLightboxPhotoId(null);
+    setRenameTargetId(null);
+    setScanProgress({
+      ...INITIAL_PROGRESS,
+      backend: getActiveEngineBackend(),
+    });
+    showToast('Cleared reference, folder, and search results');
+  }, [showToast]);
+
   const handleStartSearch = useCallback(async () => {
     if (!selectedRefFace || !stagedFolder || stagedFolder.files.length === 0) return;
 
-    // Abort any lingering run
+    // Abort any lingering run and establish a fresh session id
     abortControllerRef.current?.abort();
+    const runSessionId = scanSessionRef.current + 1;
+    scanSessionRef.current = runSessionId;
     const controller = new AbortController();
     abortControllerRef.current = controller;
     isPausedRef.current = false;
     resumeResolverRef.current = null;
 
     const backend = await ensureFaceModelsLoaded((msg) => setModelStatus(msg));
+    if (scanSessionRef.current !== runSessionId) return;
+
     const files = stagedFolder.files;
     const baseIssues = [...stagedFolder.discoveryIssues];
 
@@ -743,7 +790,7 @@ export function App() {
       }));
 
       const outcomes = await Promise.all(batch.map((target) => processSingleTarget(target)));
-      if (controller.signal.aborted) break;
+      if (controller.signal.aborted || scanSessionRef.current !== runSessionId) break;
 
       const newPhotos: ScannedPhoto[] = [];
       const newIssues: ScanIntegrityIssue[] = [];
@@ -772,6 +819,8 @@ export function App() {
           issuesCount += 1;
         }
       }
+
+      if (scanSessionRef.current !== runSessionId) break;
 
       if (newPhotos.length > 0) {
         setScannedPhotos((prev) => [...prev, ...newPhotos]);
@@ -833,6 +882,10 @@ export function App() {
 
       // Yield briefly to keep UI responsive on large collections
       await new Promise((r) => window.setTimeout(r, 0));
+    }
+
+    if (scanSessionRef.current !== runSessionId) {
+      return;
     }
 
     const cancelled = controller.signal.aborted;
@@ -973,53 +1026,104 @@ export function App() {
     );
   }, [getExportTargets, handleCopyText]);
 
-  const handleExportCsv = useCallback(() => {
-    const targets =
-      categoryFilter === 'issues' ? evaluatedResults : getExportTargets();
-    exportResultsAsCsv(targets, integrityIssues, {
-      referenceName: reference?.name ?? 'Unknown',
-      selectedFaceIndex: selectedRefFace?.index ?? 1,
-      rootPath: stagedFolder?.rootPath ?? '',
-      highThreshold,
-      reviewThreshold,
-    });
-    showToast('Exported CSV report');
-  }, [
-    categoryFilter,
-    evaluatedResults,
-    getExportTargets,
-    integrityIssues,
-    reference?.name,
-    selectedRefFace?.index,
-    stagedFolder?.rootPath,
-    highThreshold,
-    reviewThreshold,
-    showToast,
-  ]);
+  const handleOpenRenameModal = useCallback(() => {
+    const selectedVisible = visibleResults.filter((r) => selectedIds.has(r.photo.id));
+    if (selectedVisible.length !== 1) return;
+    setRenameTargetId(selectedVisible[0].photo.id);
+  }, [visibleResults, selectedIds]);
 
-  const handleExportJson = useCallback(() => {
-    const targets =
-      categoryFilter === 'issues' ? evaluatedResults : getExportTargets();
-    exportResultsAsJson(targets, integrityIssues, {
-      referenceName: reference?.name ?? 'Unknown',
-      selectedFaceIndex: selectedRefFace?.index ?? 1,
-      rootPath: stagedFolder?.rootPath ?? '',
-      highThreshold,
-      reviewThreshold,
-    });
-    showToast('Exported JSON report');
-  }, [
-    categoryFilter,
-    evaluatedResults,
-    getExportTargets,
-    integrityIssues,
-    reference?.name,
-    selectedRefFace?.index,
-    stagedFolder?.rootPath,
-    highThreshold,
-    reviewThreshold,
-    showToast,
-  ]);
+  const handleConfirmRename = useCallback(
+    async (photoId: string, newStem: string): Promise<{ok: boolean; error?: string}> => {
+      const targetPhoto = scannedPhotos.find((p) => p.id === photoId);
+      if (!targetPhoto) {
+        return {ok: false, error: 'Selected photo is no longer available.'};
+      }
+
+      const replacePathFilename = (pathStr: string, nextName: string): string => {
+        const lastSlash = Math.max(pathStr.lastIndexOf('/'), pathStr.lastIndexOf('\\'));
+        if (lastSlash < 0) return nextName;
+        return `${pathStr.slice(0, lastSlash + 1)}${nextName}`;
+      };
+
+      let newName = '';
+      let newFullPath = '';
+
+      const desktop = getDesktopBridge();
+      if (desktop?.isDesktop && targetPhoto.source === 'desktop' && desktop.renamePhotoFile) {
+        const res = await desktop.renamePhotoFile(targetPhoto.fullPath, newStem);
+        if (!res.ok || !res.newName || !res.newFullPath) {
+          return {ok: false, error: res.error || 'Could not rename photo on disk.'};
+        }
+        newName = res.newName;
+        newFullPath = res.newFullPath;
+      } else {
+        const lastDot = targetPhoto.name.lastIndexOf('.');
+        const ext =
+          lastDot > 0 && lastDot < targetPhoto.name.length - 1
+            ? targetPhoto.name.slice(lastDot)
+            : '';
+        const candidateName = `${newStem.trim()}${ext}`;
+        const movableHandle = targetPhoto.fileHandle as
+          | (FileSystemFileHandle & {move?: (name: string) => Promise<void>})
+          | undefined;
+
+        if (movableHandle && typeof movableHandle.move === 'function') {
+          try {
+            await movableHandle.move(candidateName);
+            newName = candidateName;
+            newFullPath = replacePathFilename(targetPhoto.fullPath, candidateName);
+          } catch (err) {
+            return {
+              ok: false,
+              error: err instanceof Error ? err.message : 'Browser denied renaming this file.',
+            };
+          }
+        } else {
+          return {
+            ok: false,
+            error: 'Direct disk renaming requires the Windows desktop app (.exe).',
+          };
+        }
+      }
+
+      const newRelativePath = replacePathFilename(targetPhoto.relativePath, newName);
+
+      setScannedPhotos((prev) =>
+        prev.map((p) =>
+          p.id === photoId
+            ? {
+                ...p,
+                name: newName,
+                fullPath: newFullPath,
+                relativePath: newRelativePath,
+              }
+            : p
+        )
+      );
+
+      setStagedFolder((prev) =>
+        prev
+          ? {
+              ...prev,
+              files: prev.files.map((f) =>
+                f.id === photoId
+                  ? {
+                      ...f,
+                      name: newName,
+                      fullPath: newFullPath,
+                      relativePath: newRelativePath,
+                    }
+                  : f
+              ),
+            }
+          : prev
+      );
+
+      showToast(`Renamed to ${newName}`);
+      return {ok: true};
+    },
+    [scannedPhotos, showToast]
+  );
 
   const handleDownloadZip = useCallback(async () => {
     const targets = getExportTargets();
@@ -1058,8 +1162,6 @@ export function App() {
 
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#0B0C0E] text-[#F3F4F6]">
-      <TopBar />
-
       {/* Hidden native folder picker fallback for browsers without showDirectoryPicker */}
       <input
         ref={fallbackFolderInputRef}
@@ -1092,6 +1194,8 @@ export function App() {
           onPauseScan={handlePauseScan}
           onResumeScan={handleResumeScan}
           onCancelScan={handleCancelScan}
+          onClearAll={handleClearAll}
+          canClearAll={canClearAll}
           onClearCache={handleClearCache}
           onOpenIssuesTab={() => setCategoryFilter('issues')}
         />
@@ -1120,8 +1224,7 @@ export function App() {
               onToggleSelectAll={handleToggleSelectAll}
               onPreserveFoldersChange={setPreserveFolders}
               onCopyPaths={handleCopyPaths}
-              onExportCsv={handleExportCsv}
-              onExportJson={handleExportJson}
+              onRenameSelected={handleOpenRenameModal}
               onDownloadZip={handleDownloadZip}
             />
           )}
@@ -1164,6 +1267,12 @@ export function App() {
         onOpenOriginal={handleOpenOriginal}
         onOpenFolder={handleOpenFolder}
         onSetReviewDecision={handleSetReviewDecision}
+      />
+
+      <RenameFileModal
+        result={activeRenameResult}
+        onClose={() => setRenameTargetId(null)}
+        onConfirm={handleConfirmRename}
       />
 
       {toastMessage && (

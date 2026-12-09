@@ -69,6 +69,68 @@ struct ActionResult {
     error: Option<String>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RenameResult {
+    ok: bool,
+    new_name: Option<String>,
+    new_full_path: Option<String>,
+    error: Option<String>,
+}
+
+fn validate_filename_stem(stem: &str) -> Result<String, String> {
+    let trimmed = stem.trim();
+    if trimmed.is_empty() {
+        return Err("Filename cannot be empty.".to_string());
+    }
+    if trimmed.len() > 180 {
+        return Err("Filename is too long (max 180 characters).".to_string());
+    }
+    if trimmed.ends_with('.') || trimmed.ends_with(' ') {
+        return Err("Filename cannot end with a period or space.".to_string());
+    }
+    if trimmed.contains("..") {
+        return Err("Filename cannot contain '..'.".to_string());
+    }
+    for ch in trimmed.chars() {
+        if (ch as u32) < 32
+            || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        {
+            return Err("Filename contains invalid Windows characters (\\ / : * ? \" < > |).".to_string());
+        }
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let is_reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        return Err(format!("\"{}\" is a reserved Windows filename.", trimmed));
+    }
+    Ok(trimmed.to_string())
+}
+
 fn canonicalize_lossy(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -523,6 +585,123 @@ fn open_containing_folder(
     }
 }
 
+#[tauri::command]
+fn rename_photo_file(
+    full_path: String,
+    new_stem: String,
+    state: tauri::State<'_, AuthorizedRoots>,
+) -> RenameResult {
+    let pb = PathBuf::from(&full_path);
+    if !is_path_authorized(&state.0, &pb) {
+        return RenameResult {
+            ok: false,
+            new_name: None,
+            new_full_path: None,
+            error: Some("Unauthorized file path.".to_string()),
+        };
+    }
+
+    if !pb.is_file() {
+        return RenameResult {
+            ok: false,
+            new_name: None,
+            new_full_path: None,
+            error: Some("Original photo file was not found on disk.".to_string()),
+        };
+    }
+
+    let valid_stem = match validate_filename_stem(&new_stem) {
+        Ok(s) => s,
+        Err(msg) => {
+            return RenameResult {
+                ok: false,
+                new_name: None,
+                new_full_path: None,
+                error: Some(msg),
+            };
+        }
+    };
+
+    let Some(parent_dir) = pb.parent() else {
+        return RenameResult {
+            ok: false,
+            new_name: None,
+            new_full_path: None,
+            error: Some("Unable to determine parent folder.".to_string()),
+        };
+    };
+
+    let current_name = pb
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string();
+
+    let ext = pb
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty());
+
+    let new_name = match ext {
+        Some(e) => format!("{}.{}", valid_stem, e),
+        None => valid_stem,
+    };
+
+    if new_name == current_name {
+        return RenameResult {
+            ok: true,
+            new_name: Some(current_name),
+            new_full_path: Some(clean_display_path(&pb)),
+            error: None,
+        };
+    }
+
+    let new_path = parent_dir.join(&new_name);
+    let is_case_only_change = new_name.eq_ignore_ascii_case(&current_name);
+
+    if !is_case_only_change {
+        let mut collides = new_path.exists();
+        if !collides {
+            if let Ok(entries) = fs::read_dir(parent_dir) {
+                for entry in entries.flatten() {
+                    if let Some(existing) = entry.file_name().to_str() {
+                        if existing.eq_ignore_ascii_case(&new_name) {
+                            collides = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if collides {
+            return RenameResult {
+                ok: false,
+                new_name: None,
+                new_full_path: None,
+                error: Some(format!(
+                    "A file named \"{}\" already exists in this folder.",
+                    new_name
+                )),
+            };
+        }
+    }
+
+    match fs::rename(&pb, &new_path) {
+        Ok(()) => RenameResult {
+            ok: true,
+            new_name: Some(new_name),
+            new_full_path: Some(clean_display_path(&new_path)),
+            error: None,
+        },
+        Err(err) => RenameResult {
+            ok: false,
+            new_name: None,
+            new_full_path: None,
+            error: Some(format!("Could not rename file: {}", err)),
+        },
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(AuthorizedRoots::default())
@@ -533,7 +712,8 @@ fn main() {
             walk_directory,
             read_file_with_hash,
             open_original_photo,
-            open_containing_folder
+            open_containing_folder,
+            rename_photo_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running PhotoLab Focal Match");

@@ -3,11 +3,10 @@ import {
   CheckSquare,
   Copy,
   Download,
-  FileJson,
-  FileSpreadsheet,
   LayoutGrid,
   List,
   Loader2,
+  Pencil,
   Search,
   Square,
 } from 'lucide-react';
@@ -43,8 +42,7 @@ interface ResultsToolbarProps {
   onToggleSelectAll: () => void;
   onPreserveFoldersChange: (val: boolean) => void;
   onCopyPaths: () => void;
-  onExportCsv: () => void;
-  onExportJson: () => void;
+  onRenameSelected: () => void;
   onDownloadZip: () => void;
 }
 
@@ -70,8 +68,7 @@ export const ResultsToolbar: React.FC<ResultsToolbarProps> = ({
   onToggleSelectAll,
   onPreserveFoldersChange,
   onCopyPaths,
-  onExportCsv,
-  onExportJson,
+  onRenameSelected,
   onDownloadZip,
 }) => {
   const tabs: Array<{id: CategoryFilter; label: string; count: number; accent?: boolean}> = [
@@ -283,56 +280,47 @@ export const ResultsToolbar: React.FC<ResultsToolbarProps> = ({
                 type="button"
                 onClick={onCopyPaths}
                 disabled={visibleCount === 0}
-                className="inline-flex items-center gap-1 rounded border border-[#272C36] bg-[#16191F] px-2 py-1 text-[11px] text-[#F3F4F6] hover:bg-[#1D2129] disabled:opacity-40 transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1 rounded border border-[#272C36] bg-[#16191F] px-2 py-1 text-[11px] text-[#F3F4F6] hover:bg-[#1D2129] disabled:opacity-40 transition-colors cursor-pointer whitespace-nowrap"
                 title="Copy full file paths to clipboard"
               >
                 <Copy className="w-3 h-3 text-[#9AA2B1]" />
                 Copy Paths
               </button>
+
+              <button
+                type="button"
+                onClick={onRenameSelected}
+                disabled={selectedCount !== 1}
+                className="inline-flex items-center gap-1 rounded border border-[#272C36] bg-[#16191F] px-2 py-1 text-[11px] text-[#F3F4F6] hover:bg-[#1D2129] disabled:opacity-40 transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
+                title={
+                  selectedCount === 1
+                    ? 'Rename selected photo file on disk'
+                    : 'Select 1 photo to rename on disk'
+                }
+              >
+                <Pencil className="w-3 h-3 text-[#E5A93C]" />
+                Rename
+              </button>
+
+              <button
+                type="button"
+                onClick={onDownloadZip}
+                disabled={visibleCount === 0 || isExportingZip}
+                className="inline-flex items-center gap-1 rounded bg-[#E5A93C] px-2.5 py-1 text-[11px] font-semibold text-[#0B0C0E] hover:bg-[#F0BA54] disabled:opacity-40 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                {isExportingZip ? (
+                  <>
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    ZIP {zipProgress}%
+                  </>
+                ) : (
+                  <>
+                    <Download className="w-3 h-3" />
+                    Export ZIP
+                  </>
+                )}
+              </button>
             </>
-          )}
-
-          <button
-            type="button"
-            onClick={onExportCsv}
-            disabled={counts.matches + counts.none === 0 && counts.issues === 0}
-            className="inline-flex items-center gap-1 rounded border border-[#272C36] bg-[#16191F] px-2 py-1 text-[11px] text-[#F3F4F6] hover:bg-[#1D2129] disabled:opacity-40 transition-colors cursor-pointer"
-            title="Export categorized results report as CSV"
-          >
-            <FileSpreadsheet className="w-3 h-3 text-[#9AA2B1]" />
-            CSV
-          </button>
-
-          <button
-            type="button"
-            onClick={onExportJson}
-            disabled={counts.matches + counts.none === 0 && counts.issues === 0}
-            className="inline-flex items-center gap-1 rounded border border-[#272C36] bg-[#16191F] px-2 py-1 text-[11px] text-[#F3F4F6] hover:bg-[#1D2129] disabled:opacity-40 transition-colors cursor-pointer"
-            title="Export results and integrity log as JSON"
-          >
-            <FileJson className="w-3 h-3 text-[#9AA2B1]" />
-            JSON
-          </button>
-
-          {!isIssuesTab && (
-            <button
-              type="button"
-              onClick={onDownloadZip}
-              disabled={visibleCount === 0 || isExportingZip}
-              className="inline-flex items-center gap-1 rounded bg-[#E5A93C] px-2.5 py-1 text-[11px] font-semibold text-[#0B0C0E] hover:bg-[#F0BA54] disabled:opacity-40 transition-colors cursor-pointer"
-            >
-              {isExportingZip ? (
-                <>
-                  <Loader2 className="w-3 h-3 animate-spin" />
-                  ZIP {zipProgress}%
-                </>
-              ) : (
-                <>
-                  <Download className="w-3 h-3" />
-                  Export ZIP
-                </>
-              )}
-            </button>
           )}
         </div>
       </div>

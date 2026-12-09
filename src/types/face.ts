@@ -176,6 +176,13 @@ export interface DesktopWalkResult {
   }>;
 }
 
+export interface RenameFileResult {
+  ok: boolean;
+  newName?: string;
+  newFullPath?: string;
+  error?: string;
+}
+
 export interface FocalMatchDesktopBridge {
   isDesktop: boolean;
   runtime: 'tauri' | 'electron';
@@ -188,6 +195,7 @@ export interface FocalMatchDesktopBridge {
   ) => Promise<{bytes: Uint8Array; sha256: string}>;
   openOriginalPhoto: (fullPath: string) => Promise<{ok: boolean; error?: string}>;
   openContainingFolder: (fullPath: string) => Promise<{ok: boolean; error?: string}>;
+  renamePhotoFile?: (fullPath: string, newStem: string) => Promise<RenameFileResult>;
 }
 
 declare global {
