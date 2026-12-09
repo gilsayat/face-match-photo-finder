@@ -29,8 +29,23 @@ export function getActiveEngineBackend(): string {
 }
 
 function resolveLocalModelsPath(): string {
-  const url = new URL('models', window.location.href);
+  const baseHref = window.location.href.split('#')[0].split('?')[0];
+  const url = new URL('./models', baseHref);
   return url.toString().replace(/\/$/, '');
+}
+
+type TfLike = {
+  ready?: () => Promise<void>;
+  setBackend?: (name: string) => Promise<boolean>;
+  getBackend?: () => string;
+};
+
+async function switchToCpuBackend(): Promise<string> {
+  const tf = faceapi.tf as unknown as TfLike;
+  await tf.setBackend?.('cpu');
+  await tf.ready?.();
+  activeBackend = tf.getBackend?.() || 'cpu';
+  return activeBackend;
 }
 
 export async function ensureFaceModelsLoaded(
@@ -43,21 +58,19 @@ export async function ensureFaceModelsLoaded(
   }
 
   loadingPromise = (async () => {
-    const tf = faceapi.tf as unknown as {
-      ready?: () => Promise<void>;
-      setBackend?: (name: string) => Promise<boolean>;
-      getBackend?: () => string;
-    };
+    const tf = faceapi.tf as unknown as TfLike;
 
     onStatus?.('Initializing GPU/CPU neural runtime...');
     try {
-      await tf.setBackend?.('webgl');
-      await tf.ready?.();
-      activeBackend = tf.getBackend?.() || 'webgl';
+      const ok = await tf.setBackend?.('webgl');
+      if (ok === false) {
+        await switchToCpuBackend();
+      } else {
+        await tf.ready?.();
+        activeBackend = tf.getBackend?.() || 'webgl';
+      }
     } catch {
-      await tf.setBackend?.('cpu');
-      await tf.ready?.();
-      activeBackend = tf.getBackend?.() || 'cpu';
+      await switchToCpuBackend();
     }
 
     const modelBase = resolveLocalModelsPath();
@@ -80,6 +93,25 @@ export async function ensureFaceModelsLoaded(
     return activeBackend;
   } catch (err) {
     loadingPromise = null;
+    throw err;
+  }
+}
+
+async function detectAllFacesWithCpuFallback(canvas: HTMLCanvasElement) {
+  const options = new faceapi.SsdMobilenetv1Options({minConfidence: MIN_FACE_CONFIDENCE});
+  try {
+    return await faceapi
+      .detectAllFaces(canvas, options)
+      .withFaceLandmarks()
+      .withFaceDescriptors();
+  } catch (err) {
+    if (activeBackend !== 'cpu') {
+      await switchToCpuBackend();
+      return await faceapi
+        .detectAllFaces(canvas, options)
+        .withFaceLandmarks()
+        .withFaceDescriptors();
+    }
     throw err;
   }
 }
@@ -407,13 +439,7 @@ export async function analyzeReferencePhoto(file: File): Promise<{
   const {img, objectUrl} = await loadImageElement(file, file.name);
   const {canvas, scale} = drawScaledCanvas(img, 1400);
 
-  const rawDetections = await faceapi
-    .detectAllFaces(
-      canvas,
-      new faceapi.SsdMobilenetv1Options({minConfidence: MIN_FACE_CONFIDENCE})
-    )
-    .withFaceLandmarks()
-    .withFaceDescriptors();
+  const rawDetections = await detectAllFacesWithCpuFallback(canvas);
 
   const validDetections = rawDetections.filter((det) =>
     isValidHumanFaceDetection(det, scale)
@@ -467,13 +493,7 @@ export async function extractPhotoFacesFromBlob(
     const thumbnailUrl = createThumbnailDataUrl(img, 320);
     const {canvas, scale} = drawScaledCanvas(img, 1280);
 
-    const rawDetections = await faceapi
-      .detectAllFaces(
-        canvas,
-        new faceapi.SsdMobilenetv1Options({minConfidence: MIN_FACE_CONFIDENCE})
-      )
-      .withFaceLandmarks()
-      .withFaceDescriptors();
+    const rawDetections = await detectAllFacesWithCpuFallback(canvas);
 
     const validDetections = rawDetections.filter((det) =>
       isValidHumanFaceDetection(det, scale)

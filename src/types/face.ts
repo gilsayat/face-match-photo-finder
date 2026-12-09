@@ -177,6 +177,8 @@ export interface FocalMatchDesktopBridge {
   isDesktop: boolean;
   runtime: 'tauri' | 'electron';
   selectFolder: () => Promise<{rootPath: string; rootName: string} | null>;
+  selectReferencePhoto?: () => Promise<File | null>;
+  readClipboardImage?: () => Promise<File | null>;
   walkDirectory: (rootPath: string) => Promise<DesktopWalkResult>;
   readFileWithHash: (
     fullPath: string

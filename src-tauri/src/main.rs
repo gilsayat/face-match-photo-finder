@@ -152,6 +152,83 @@ async fn select_folder(
     .map_err(|e| e.to_string())?
 }
 
+/// Opens a native Windows file picker for ONE reference photo and returns
+/// `[u32_le(name_len) | utf8_name | raw_image_bytes]` as binary IPC (empty response = cancelled).
+#[tauri::command]
+async fn select_reference_photo() -> Result<Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let picked = rfd::FileDialog::new()
+            .set_title("Select Reference Photo")
+            .add_filter("Photos", &["jpg", "jpeg", "png", "webp", "bmp"])
+            .pick_file();
+
+        let Some(file_path) = picked else {
+            return Ok(Response::new(Vec::new()));
+        };
+
+        let name = file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("reference.jpg")
+            .as_bytes()
+            .to_vec();
+        let bytes = fs::read(&file_path)
+            .map_err(|e| format!("Unable to read reference photo: {}", e))?;
+
+        let name_len = (name.len() as u32).to_le_bytes();
+        let mut payload = Vec::with_capacity(4 + name.len() + bytes.len());
+        payload.extend_from_slice(&name_len);
+        payload.extend_from_slice(&name);
+        payload.extend_from_slice(&bytes);
+
+        Ok(Response::new(payload))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Reads an image directly from the native Windows clipboard (e.g. Win+Shift+S / Copy Image)
+/// and encodes it to PNG bytes returned over binary IPC (empty response = no image on clipboard).
+#[tauri::command]
+async fn read_clipboard_image() -> Result<Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut clipboard = match arboard::Clipboard::new() {
+            Ok(cb) => cb,
+            Err(_) => return Ok(Response::new(Vec::new())),
+        };
+
+        let img_data = match clipboard.get_image() {
+            Ok(img) => img,
+            Err(_) => return Ok(Response::new(Vec::new())),
+        };
+
+        if img_data.width == 0 || img_data.height == 0 {
+            return Ok(Response::new(Vec::new()));
+        }
+
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(
+                &mut png_bytes,
+                img_data.width as u32,
+                img_data.height as u32,
+            );
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder
+                .write_header()
+                .map_err(|e| format!("Clipboard PNG header error: {}", e))?;
+            writer
+                .write_image_data(img_data.bytes.as_ref())
+                .map_err(|e| format!("Clipboard PNG encode error: {}", e))?;
+        }
+
+        Ok(Response::new(png_bytes))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn walk_recursive(
     current_dir: &Path,
     root_name: &str,
@@ -451,6 +528,8 @@ fn main() {
         .manage(AuthorizedRoots::default())
         .invoke_handler(tauri::generate_handler![
             select_folder,
+            select_reference_photo,
+            read_clipboard_image,
             walk_directory,
             read_file_with_hash,
             open_original_photo,

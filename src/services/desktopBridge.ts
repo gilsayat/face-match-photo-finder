@@ -32,6 +32,26 @@ function bytesToHex(bytes: Uint8Array): string {
   return hex;
 }
 
+function toUint8Array(raw: ArrayBuffer | Uint8Array | number[]): Uint8Array {
+  if (raw instanceof Uint8Array) return raw;
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+  return new Uint8Array(raw);
+}
+
+function mimeFromFilename(filename: string): string {
+  const ext = filename.split('.').pop()?.toLowerCase() ?? '';
+  switch (ext) {
+    case 'png':
+      return 'image/png';
+    case 'webp':
+      return 'image/webp';
+    case 'bmp':
+      return 'image/bmp';
+    default:
+      return 'image/jpeg';
+  }
+}
+
 let cachedTauriBridge: FocalMatchDesktopBridge | null = null;
 
 /**
@@ -47,6 +67,38 @@ export function getDesktopBridge(): FocalMatchDesktopBridge | null {
         runtime: 'tauri',
         selectFolder: () =>
           invoke<{rootPath: string; rootName: string} | null>('select_folder'),
+        selectReferencePhoto: async () => {
+          const raw = await invoke<ArrayBuffer | Uint8Array | number[]>(
+            'select_reference_photo'
+          );
+          const payload = toUint8Array(raw);
+          if (payload.byteLength === 0) return null;
+          if (payload.byteLength < 4) {
+            throw new Error('Invalid reference photo response');
+          }
+          const view = new DataView(
+            payload.buffer,
+            payload.byteOffset,
+            payload.byteLength
+          );
+          const nameLen = view.getUint32(0, true);
+          if (4 + nameLen > payload.byteLength) {
+            throw new Error('Malformed reference photo payload');
+          }
+          const nameBytes = payload.subarray(4, 4 + nameLen);
+          const name = new TextDecoder('utf-8').decode(nameBytes) || 'reference.jpg';
+          const imageBytes = payload.slice(4 + nameLen);
+          return new File([imageBytes], name, {type: mimeFromFilename(name)});
+        },
+        readClipboardImage: async () => {
+          const raw = await invoke<ArrayBuffer | Uint8Array | number[]>(
+            'read_clipboard_image'
+          );
+          const payload = toUint8Array(raw);
+          if (payload.byteLength === 0) return null;
+          const copy = payload.slice();
+          return new File([copy], 'pasted-reference.png', {type: 'image/png'});
+        },
         walkDirectory: (rootPath: string) =>
           invoke<DesktopWalkResult>('walk_directory', {rootPath}),
         readFileWithHash: async (fullPath: string) => {
@@ -54,13 +106,7 @@ export function getDesktopBridge(): FocalMatchDesktopBridge | null {
             'read_file_with_hash',
             {fullPath}
           );
-          const payload =
-            raw instanceof Uint8Array
-              ? raw
-              : raw instanceof ArrayBuffer
-                ? new Uint8Array(raw)
-                : new Uint8Array(raw);
-
+          const payload = toUint8Array(raw);
           if (payload.byteLength < 32) {
             throw new Error('Invalid binary file response from desktop runtime');
           }

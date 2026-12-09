@@ -21,6 +21,7 @@ import type {
   ScanProgress,
   StagedFolderSelection,
 } from '../types/face';
+import {isSupportedPhotoExtension} from '../services/folderScanner';
 
 interface InspectorRailProps {
   reference: ReferencePhotoState | null;
@@ -33,6 +34,7 @@ interface InspectorRailProps {
   batchSize: 1 | 2 | 4;
   useCache: boolean;
   onReferenceFile: (file: File) => void;
+  onBrowseReference: () => Promise<boolean>;
   onPasteReference: () => void;
   onClearReference: () => void;
   onSelectFace: (faceId: string) => void;
@@ -69,6 +71,7 @@ export const InspectorRail: React.FC<InspectorRailProps> = ({
   batchSize,
   useCache,
   onReferenceFile,
+  onBrowseReference,
   onPasteReference,
   onClearReference,
   onSelectFace,
@@ -110,10 +113,19 @@ export const InspectorRail: React.FC<InspectorRailProps> = ({
 
   const handleRefDrop = (e: React.DragEvent) => {
     e.preventDefault();
+    e.stopPropagation();
     setIsDragOver(false);
     const file = e.dataTransfer.files?.[0];
-    if (file && file.type.startsWith('image/')) {
+    if (file && (file.type.startsWith('image/') || isSupportedPhotoExtension(file.name))) {
       onReferenceFile(file);
+    }
+  };
+
+  const handleOpenBrowse = async () => {
+    if (isActiveRun || isAnalyzingRef) return;
+    const handledNatively = await onBrowseReference();
+    if (!handledNatively) {
+      refInputRef.current?.click();
     }
   };
 
@@ -168,15 +180,16 @@ export const InspectorRail: React.FC<InspectorRailProps> = ({
           <div
             role="button"
             tabIndex={0}
-            onClick={() => refInputRef.current?.click()}
+            onClick={() => void handleOpenBrowse()}
             onKeyDown={(e) => {
               if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault();
-                refInputRef.current?.click();
+                void handleOpenBrowse();
               }
             }}
             onDragOver={(e) => {
               e.preventDefault();
+              e.stopPropagation();
               setIsDragOver(true);
             }}
             onDragLeave={() => setIsDragOver(false)}

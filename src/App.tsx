@@ -23,6 +23,7 @@ import {
 } from './services/faceEngine';
 import {
   discoverFromFileList,
+  isSupportedPhotoExtension,
   readTargetFileWithHash,
   selectAndDiscoverTargetFolder,
 } from './services/folderScanner';
@@ -169,6 +170,19 @@ export function App() {
     }
   }, []);
 
+  // Prevent WebView2 / browser from navigating away if a file is dropped outside the dropzone
+  useEffect(() => {
+    const preventNavigation = (e: DragEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('dragover', preventNavigation);
+    window.addEventListener('drop', preventNavigation);
+    return () => {
+      window.removeEventListener('dragover', preventNavigation);
+      window.removeEventListener('drop', preventNavigation);
+    };
+  }, []);
+
   const selectedRefFace = useMemo(
     () => reference?.faces.find((f) => f.id === reference.selectedFaceId) ?? null,
     [reference]
@@ -264,28 +278,53 @@ export function App() {
     (categoryFilter === 'issues' && integrityIssues.length > 0);
 
   // STEP 1 HANDLERS
-  const handleReferenceFile = useCallback(async (file: File) => {
-    setIsAnalyzingRef(true);
-    setRefError(null);
-    try {
-      const analysis = await analyzeReferencePhoto(file);
-      const firstFaceId = analysis.faces.length > 0 ? analysis.faces[0].id : null;
-      setReference({
-        file,
-        name: file.name,
-        previewUrl: analysis.previewUrl,
-        naturalWidth: analysis.naturalWidth,
-        naturalHeight: analysis.naturalHeight,
-        faces: analysis.faces,
-        selectedFaceId: firstFaceId,
-      });
-      setReviewDecisions({});
-    } catch (err) {
-      setRefError(err instanceof Error ? err.message : 'Unable to analyze reference photo');
-    } finally {
-      setIsAnalyzingRef(false);
+  const handleReferenceFile = useCallback(
+    async (file: File) => {
+      setIsAnalyzingRef(true);
+      setRefError(null);
+      try {
+        const analysis = await analyzeReferencePhoto(file);
+        const firstFaceId = analysis.faces.length > 0 ? analysis.faces[0].id : null;
+        setReference({
+          file,
+          name: file.name,
+          previewUrl: analysis.previewUrl,
+          naturalWidth: analysis.naturalWidth,
+          naturalHeight: analysis.naturalHeight,
+          faces: analysis.faces,
+          selectedFaceId: firstFaceId,
+        });
+        setReviewDecisions({});
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Unable to analyze reference photo';
+        setRefError(message);
+        showToast(message);
+      } finally {
+        setIsAnalyzingRef(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleBrowseReference = useCallback(async (): Promise<boolean> => {
+    const desktop = getDesktopBridge();
+    if (!desktop?.selectReferencePhoto) {
+      return false;
     }
-  }, []);
+    try {
+      const file = await desktop.selectReferencePhoto();
+      if (file) {
+        await handleReferenceFile(file);
+      }
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Unable to open reference photo';
+      setRefError(message);
+      showToast(message);
+    }
+    return true;
+  }, [handleReferenceFile, showToast]);
 
   const handleClearReference = useCallback(() => {
     setReference(null);
@@ -298,6 +337,27 @@ export function App() {
       return;
     }
 
+    // 1. Native Tauri Windows clipboard reader (works offline without HTTPS clipboard permissions)
+    const desktop = getDesktopBridge();
+    if (desktop?.readClipboardImage) {
+      try {
+        const nativeFile = await desktop.readClipboardImage();
+        if (nativeFile) {
+          await handleReferenceFile(nativeFile);
+          showToast('Pasted reference photo');
+          return;
+        }
+        showToast('No image found in clipboard');
+        return;
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Unable to read clipboard image'
+        );
+        return;
+      }
+    }
+
+    // 2. Web Clipboard API fallback
     if (!navigator.clipboard || typeof navigator.clipboard.read !== 'function') {
       showToast('Press Ctrl+V to paste an image from your clipboard');
       return;
@@ -338,22 +398,31 @@ export function App() {
       }
 
       const data = e.clipboardData;
-      if (!data) return;
-
       let imageFile: File | null = null;
-      if (data.items) {
+      if (data?.items) {
         for (let i = 0; i < data.items.length; i++) {
           const item = data.items[i];
-          if (item.kind === 'file' && item.type.startsWith('image/')) {
-            imageFile = item.getAsFile();
-            if (imageFile) break;
+          if (item.kind === 'file') {
+            const candidate = item.getAsFile();
+            if (
+              candidate &&
+              (candidate.type.startsWith('image/') ||
+                isSupportedPhotoExtension(candidate.name))
+            ) {
+              imageFile = candidate;
+              break;
+            }
           }
         }
       }
-      if (!imageFile && data.files) {
+      if (!imageFile && data?.files) {
         for (let i = 0; i < data.files.length; i++) {
-          if (data.files[i].type.startsWith('image/')) {
-            imageFile = data.files[i];
+          const candidate = data.files[i];
+          if (
+            candidate.type.startsWith('image/') ||
+            isSupportedPhotoExtension(candidate.name)
+          ) {
+            imageFile = candidate;
             break;
           }
         }
@@ -371,12 +440,20 @@ export function App() {
               );
         void handleReferenceFile(namedFile);
         showToast('Pasted reference photo');
+        return;
+      }
+
+      // In Tauri Windows .exe, fall back to native clipboard image read on Ctrl+V
+      const desktop = getDesktopBridge();
+      if (desktop?.readClipboardImage) {
+        e.preventDefault();
+        void handlePasteReference();
       }
     };
 
     window.addEventListener('paste', onWindowPaste);
     return () => window.removeEventListener('paste', onWindowPaste);
-  }, [handleReferenceFile, scanProgress.status, showToast]);
+  }, [handlePasteReference, handleReferenceFile, scanProgress.status, showToast]);
 
   const handleSelectFace = useCallback((faceId: string) => {
     setReference((prev) => (prev ? {...prev, selectedFaceId: faceId} : prev));
@@ -922,6 +999,7 @@ export function App() {
           batchSize={batchSize}
           useCache={useCache}
           onReferenceFile={handleReferenceFile}
+          onBrowseReference={handleBrowseReference}
           onPasteReference={handlePasteReference}
           onClearReference={handleClearReference}
           onSelectFace={handleSelectFace}
